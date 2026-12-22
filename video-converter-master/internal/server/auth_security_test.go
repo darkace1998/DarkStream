@@ -114,6 +114,51 @@ func TestWorkerTokensEnforcedWhenNoMasterKey(t *testing.T) {
 	require.Equal(t, "worker:w1", actor)
 }
 
+// The exact path /api/worker (worker admin DELETE) is a worker route too.
+// Regression: matching only the "/api/worker/" prefix excluded the exact path,
+// so with no master api_key but worker_tokens configured, HandleWorkerAdmin was
+// reachable without any credentials.
+func TestWorkerAdminExactPathEnforcesWorkerTokens(t *testing.T) {
+	srv := newTestServer(t)
+	srv.apiKey = ""
+	srv.masterCfg.Server.APIKey = ""
+	srv.workerTokens = map[string]string{"w1": testWorkerToken1}
+
+	noCreds := httptest.NewRequest(http.MethodDelete, "/api/worker?worker_id=w1", nil)
+	_, ok := srv.authenticateAPICall(noCreds)
+	require.False(t, ok, "exact /api/worker must require a token when worker_tokens are set and no api_key exists")
+
+	withToken := httptest.NewRequest(http.MethodDelete, "/api/worker?worker_id=w1", nil)
+	withToken.Header.Set("Authorization", "Bearer worker-token-1")
+	actor, ok := srv.authenticateAPICall(withToken)
+	require.True(t, ok)
+	require.Equal(t, "worker:w1", actor)
+
+	// The admin handler still binds a worker token to its own worker_id.
+	rec := httptest.NewRecorder()
+	srv.HandleWorkerAdmin(rec, withActor(httptest.NewRequest(http.MethodDelete, "/api/worker?worker_id=w2", nil), "worker:w1"))
+	require.Equal(t, http.StatusForbidden, rec.Code, "worker:w1 token must not delete w2")
+}
+
+// With a master api_key configured, the exact /api/worker path keeps requiring
+// credentials: no credentials are rejected and the master key is accepted.
+func TestWorkerAdminExactPathWithMasterKey(t *testing.T) {
+	srv := newTestServer(t)
+	srv.apiKey = testAPIKey
+	srv.masterCfg.Server.APIKey = testAPIKey
+	srv.workerTokens = map[string]string{"w1": testWorkerToken1}
+
+	noCreds := httptest.NewRequest(http.MethodDelete, "/api/worker?worker_id=w1", nil)
+	_, ok := srv.authenticateAPICall(noCreds)
+	require.False(t, ok)
+
+	withKey := httptest.NewRequest(http.MethodDelete, "/api/worker?worker_id=w1", nil)
+	withKey.Header.Set("Authorization", "Bearer "+testAPIKey)
+	actor, ok := srv.authenticateAPICall(withKey)
+	require.True(t, ok)
+	require.Equal(t, actorMasterKey, actor)
+}
+
 // POST /api/worker/job-log stores the tail, bound to the job's worker.
 func TestHandleJobLog(t *testing.T) {
 	srv := newTestServer(t)

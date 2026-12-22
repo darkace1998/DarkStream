@@ -66,7 +66,10 @@ func isSSEPath(path string) bool {
 // Accepted credentials: master API key (any route), per-worker token
 // (/api/worker/* only), short-lived stream token (SSE endpoints only).
 func (s *Server) authenticateAPICall(r *http.Request) (string, bool) {
-	workerPath := strings.HasPrefix(r.URL.Path, "/api/worker/")
+	// The exact path "/api/worker" (worker admin) is a worker route as well;
+	// matching only the "/api/worker/" prefix would exclude it and leave it
+	// anonymous when no master API key is configured.
+	workerPath := r.URL.Path == "/api/worker" || strings.HasPrefix(r.URL.Path, "/api/worker/")
 	// With no master API key configured, worker routes still enforce
 	// per-worker tokens when worker_tokens are set; everything else stays
 	// anonymous (the master logs a startup warning for that case).
