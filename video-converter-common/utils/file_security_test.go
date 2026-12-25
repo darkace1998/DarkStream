@@ -281,3 +281,47 @@ func TestValidatePathWithinBaseRejectsSymlinkEscape(t *testing.T) {
 		t.Errorf("non-existent in-base target rejected: %v", err)
 	}
 }
+
+// Missing directories below a symlink must not hide where the link points.
+func TestValidatePathWithinBaseResolvesDeepSymlinks(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(base, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing"), filepath.Join(base, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"escape/new/deeper/file.mp4", "dangling", "dangling/file.mp4"} {
+		if got, err := ValidatePathWithinBase(base, target); err == nil {
+			t.Errorf("%s: escaped to %s", target, got)
+		}
+	}
+}
+
+// A base reached through a symlink must accept targets in directories that do
+// not exist yet.
+func TestValidatePathWithinBaseAcceptsSymlinkedBase(t *testing.T) {
+	realBase := t.TempDir()
+	link := filepath.Join(t.TempDir(), "media")
+	if err := os.Symlink(realBase, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ValidatePathWithinBase(link, filepath.Join(link, "new", "deeper", "file.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(realBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want = filepath.Join(want, "new", "deeper", "file.mp4"); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+func TestValidatePathWithinBaseRejectsEmptyBase(t *testing.T) {
+	if _, err := ValidatePathWithinBase("", "file.mp4"); err == nil {
+		t.Error("empty base must be rejected instead of meaning the working directory")
+	}
+}

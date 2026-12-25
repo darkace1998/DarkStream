@@ -164,12 +164,9 @@ func (w *Watcher) addDirRecursive(dir string, currentDepth int, processFiles boo
 			continue
 		}
 		if processFiles {
-			job, procErr := w.scanner.ProcessFile(fullPath)
-			if procErr != nil || job == nil {
-				continue
-			}
-			slog.Info("Watcher found existing video file in new directory", "path", fullPath, "job_id", job.ID)
-			w.sendJob(job)
+			// The file may still be being copied, so wait for it to settle like
+			// any other new file instead of hashing it right here.
+			w.debounceEvent(fullPath)
 		}
 	}
 

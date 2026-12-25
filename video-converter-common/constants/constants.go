@@ -7,6 +7,7 @@ const (
 	JobStatusProcessing = "processing"
 	JobStatusCompleted  = "completed"
 	JobStatusFailed     = "failed"
+	JobStatusCancelled  = "cancelled"
 )
 
 // Worker statuses
@@ -32,6 +33,13 @@ const (
 	DefaultMaxRetries       = 3
 	DefaultHeartbeatSeconds = 30
 	DefaultJobCheckSeconds  = 5
+	// WorkerOfflineSeconds is how long a worker may stay silent before the
+	// master treats it as offline and reassigns its jobs.
+	WorkerOfflineSeconds = 120
+	// MaxHeartbeatSeconds is the longest accepted heartbeat interval. It must
+	// stay well below WorkerOfflineSeconds, otherwise a healthy worker would be
+	// declared offline between two heartbeats.
+	MaxHeartbeatSeconds = 60
 )
 
 // Job priorities

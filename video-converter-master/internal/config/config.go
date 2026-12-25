@@ -22,7 +22,7 @@ func LoadMasterConfig(path string) (*models.MasterConfig, error) {
 }
 
 // parseMasterConfig decodes YAML config data strictly (unknown fields are
-// rejected) into a MasterConfig.
+// rejected) into a MasterConfig and fills in defaults for omitted settings.
 func parseMasterConfig(data []byte) (*models.MasterConfig, error) {
 	var cfg models.MasterConfig
 	if len(bytes.TrimSpace(data)) > 0 {
@@ -31,6 +31,9 @@ func parseMasterConfig(data []byte) (*models.MasterConfig, error) {
 		err := dec.Decode(&cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse config file: %w", err)
+		}
+		if err := applyDefaults(&cfg, data); err != nil {
+			return nil, err
 		}
 	}
 	return &cfg, nil

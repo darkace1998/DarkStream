@@ -140,7 +140,7 @@ type ScanLocation struct {
 	ScanInterval     time.Duration `json:"scan_interval"     yaml:"scan_interval"` // 0 = scan only on startup/watch events
 	EnableWatch      bool          `json:"enable_watch"      yaml:"enable_watch"`  // fsnotify watcher for this location
 	VideoExtensions  []string      `json:"video_extensions"  yaml:"video_extensions"`
-	RecursiveDepth   int           `json:"recursive_depth"   yaml:"recursive_depth"` // -1 unlimited
+	RecursiveDepth   int           `json:"recursive_depth"   yaml:"recursive_depth"` // -1 unlimited (default when omitted in the config file), 0 root only
 	MinFileSize      int64         `json:"min_file_size"     yaml:"min_file_size"`
 	MaxFileSize      int64         `json:"max_file_size"     yaml:"max_file_size"`
 	SkipHiddenFiles  bool          `json:"skip_hidden_files" yaml:"skip_hidden_files"`
@@ -167,10 +167,16 @@ const DefaultScanLocationEngines = 4
 
 // NormalizeScanLocations migrates the legacy single-root scanner settings into
 // the Locations list and fills in per-location defaults. It is idempotent.
+//
+// RecursiveDepth is taken literally (0 = root only): whether the key was
+// omitted can only be decided while parsing the file, so the config loader
+// substitutes the default there.
 func (c *MasterConfig) NormalizeScanLocations() {
 	s := &c.Scanner
 	normalPriority := constants.JobPriorityNormal
-	if len(s.Locations) == 0 && s.RootPath != "" {
+	// Only a missing list is migrated. An explicitly empty one ("locations: []")
+	// means every location was removed on purpose and must stay empty.
+	if s.Locations == nil && s.RootPath != "" {
 		s.Locations = []ScanLocation{{
 			ID:               "default",
 			Name:             "Default",
@@ -208,12 +214,6 @@ func (c *MasterConfig) NormalizeScanLocations() {
 		}
 		if len(loc.VideoExtensions) == 0 {
 			loc.VideoExtensions = s.VideoExtensions
-		}
-		if loc.RecursiveDepth == 0 && s.RecursiveDepth != 0 {
-			loc.RecursiveDepth = s.RecursiveDepth
-		}
-		if loc.RecursiveDepth == 0 {
-			loc.RecursiveDepth = -1
 		}
 		if loc.Priority == nil {
 			loc.Priority = &normalPriority

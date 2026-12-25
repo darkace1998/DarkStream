@@ -72,6 +72,9 @@ type Manager struct {
 	mu       sync.RWMutex
 	config   *ActiveConfig
 	filePath string
+	// saveMu serializes updates including their file write, so the file always
+	// ends up holding the newest version. It is taken before mu.
+	saveMu sync.Mutex
 }
 
 // NewManager creates a new configuration manager
@@ -84,6 +87,7 @@ func NewManager(jsonPath string, yamlDefaults *models.ConversionSettings, worker
 	// Try to load from JSON file first
 	cfg, loadErr := m.loadFromFile()
 	if loadErr == nil {
+		normalizeWorkerConfig(&cfg.Worker)
 		// Validate loaded config to catch manually edited invalid configurations
 		validErr := validateConfig(cfg)
 		if validErr != nil {
@@ -98,6 +102,7 @@ func NewManager(jsonPath string, yamlDefaults *models.ConversionSettings, worker
 	worker := getDefaultWorkerConfig()
 	if workerDefaults != nil {
 		worker = *workerDefaults
+		normalizeWorkerConfig(&worker)
 	}
 
 	// Fall back to YAML defaults
@@ -151,6 +156,32 @@ func getDefaultWorkerConfig() WorkerConfig {
 	}
 }
 
+// normalizeWorkerConfig replaces unset numeric settings with their defaults and
+// caps the heartbeat interval. It keeps a partially filled worker_defaults
+// section (or a file written by an older version) from failing validation,
+// which would discard the whole stored configuration on the next start.
+func normalizeWorkerConfig(w *WorkerConfig) {
+	def := getDefaultWorkerConfig()
+	for _, f := range []struct {
+		value    *int
+		fallback int
+	}{
+		{&w.Concurrency, def.Concurrency},
+		{&w.HeartbeatInterval, def.HeartbeatInterval},
+		{&w.JobCheckInterval, def.JobCheckInterval},
+		{&w.JobTimeout, def.JobTimeout},
+		{&w.DownloadTimeout, def.DownloadTimeout},
+		{&w.UploadTimeout, def.UploadTimeout},
+		{&w.CacheCleanupAge, def.CacheCleanupAge},
+		{&w.FFmpegTimeout, def.FFmpegTimeout},
+	} {
+		if *f.value <= 0 {
+			*f.value = f.fallback
+		}
+	}
+	w.HeartbeatInterval = min(w.HeartbeatInterval, constants.MaxHeartbeatSeconds)
+}
+
 // getDefaultFormat returns a default format if none specified
 func getDefaultFormat(format string) string {
 	if format == "" {
@@ -201,6 +232,12 @@ func (m *Manager) Update(cfg *ActiveConfig) error {
 	if err != nil {
 		return err
 	}
+	if incompatible := validateContainerCodecs(cfg); len(incompatible) > 0 {
+		return &ValidationErrors{Errors: incompatible}
+	}
+
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 
 	m.mu.Lock()
 	cfg.UpdatedAt = time.Now()
@@ -219,7 +256,7 @@ func (m *Manager) Update(cfg *ActiveConfig) error {
 		return fmt.Errorf("failed to marshal config: %w", marshalErr)
 	}
 
-	// Perform file I/O outside the critical section to reduce lock contention
+	// Perform file I/O outside mu so readers are not blocked by the disk
 	saveErr := m.saveToFileData(configData)
 	if saveErr != nil {
 		// Log the error but don't fail - in-memory state is already updated
@@ -286,6 +323,9 @@ var (
 		constants.CodecH264: true, constants.CodecH265: true, "hevc": true,
 		constants.CodecVP9: true, constants.CodecAV1: true,
 	}
+
+	// Hardware encoders are passed through to ffmpeg by name.
+	hwVideoCodecPattern = regexp.MustCompile(`^(h264|hevc|av1|vp9)_(nvenc|qsv|vaapi|vulkan|amf|videotoolbox)$`)
 
 	validPresets = map[string]bool{
 		"ultrafast": true, "superfast": true, "veryfast": true, "faster": true,
@@ -366,10 +406,10 @@ func validateVideoConfig(cfg *ActiveConfig) []ValidationError {
 		})
 	}
 
-	if cfg.Video.Codec != "" && !validVideoCodecs[cfg.Video.Codec] {
+	if cfg.Video.Codec != "" && !validVideoCodecs[cfg.Video.Codec] && !hwVideoCodecPattern.MatchString(cfg.Video.Codec) {
 		errors = append(errors, ValidationError{
 			Field:   "video.codec",
-			Message: "must be one of: h264, h265, hevc, vp9, av1",
+			Message: "must be one of: h264, h265, hevc, vp9, av1, or a hardware encoder such as h264_nvenc, hevc_qsv, h264_vaapi",
 		})
 	}
 
@@ -433,6 +473,31 @@ func validateOutputConfig(cfg *ActiveConfig) []ValidationError {
 	return errors
 }
 
+// validateContainerCodecs rejects codec choices the output container cannot
+// hold. Only WebM is this strict: ffmpeg refuses anything but VP8/VP9/AV1 video
+// with Vorbis/Opus audio, so every job would fail. The check applies to updates
+// only, a stored configuration is still loaded as it is.
+func validateContainerCodecs(cfg *ActiveConfig) []ValidationError {
+	if cfg.Output.Format != constants.FormatWebM {
+		return nil
+	}
+	var errors []ValidationError
+	video, _, _ := strings.Cut(cfg.Video.Codec, "_")
+	if video != constants.CodecVP9 && video != constants.CodecAV1 {
+		errors = append(errors, ValidationError{
+			Field:   "video.codec",
+			Message: "webm output requires vp9 or av1",
+		})
+	}
+	if cfg.Audio.Codec != constants.AudioCodecOPUS && cfg.Audio.Codec != constants.AudioCodecVorbis {
+		errors = append(errors, ValidationError{
+			Field:   "audio.codec",
+			Message: "webm output requires opus or vorbis",
+		})
+	}
+	return errors
+}
+
 // validateWorkerConfig validates the worker section of the configuration.
 func validateWorkerConfig(cfg *ActiveConfig) []ValidationError {
 	errors := make([]ValidationError, 0, 4)
@@ -443,10 +508,10 @@ func validateWorkerConfig(cfg *ActiveConfig) []ValidationError {
 			Message: "must be at least 1",
 		})
 	}
-	if cfg.Worker.HeartbeatInterval < 1 {
+	if cfg.Worker.HeartbeatInterval < 1 || cfg.Worker.HeartbeatInterval > constants.MaxHeartbeatSeconds {
 		errors = append(errors, ValidationError{
 			Field:   "worker.heartbeat_interval",
-			Message: "must be at least 1 second",
+			Message: fmt.Sprintf("must be between 1 and %d seconds", constants.MaxHeartbeatSeconds),
 		})
 	}
 	if cfg.Worker.JobCheckInterval < 1 {
@@ -460,6 +525,25 @@ func validateWorkerConfig(cfg *ActiveConfig) []ValidationError {
 			Field:   "worker.job_timeout",
 			Message: "must be at least 60 seconds",
 		})
+	}
+	for _, f := range []struct {
+		name  string
+		value int64
+	}{
+		{"max_api_requests_per_min", int64(cfg.Worker.MaxAPIRequestsPerMin)},
+		{"download_timeout", int64(cfg.Worker.DownloadTimeout)},
+		{"upload_timeout", int64(cfg.Worker.UploadTimeout)},
+		{"ffmpeg_timeout", int64(cfg.Worker.FFmpegTimeout)},
+		{"cache_cleanup_age", int64(cfg.Worker.CacheCleanupAge)},
+		{"max_cache_size", cfg.Worker.MaxCacheSize},
+		{"bandwidth_limit", cfg.Worker.BandwidthLimit},
+	} {
+		if f.value < 0 {
+			errors = append(errors, ValidationError{
+				Field:   "worker." + f.name,
+				Message: "must not be negative",
+			})
+		}
 	}
 	if cfg.Worker.LogLevel != "" && !validLogLevels[cfg.Worker.LogLevel] {
 		errors = append(errors, ValidationError{

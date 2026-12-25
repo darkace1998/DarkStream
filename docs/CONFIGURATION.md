@@ -131,7 +131,7 @@ the file is listed in `.gitignore` — never commit it, and prefer file permissi
 *   `root_path`: Directory to scan for source video files.
 *   `video_extensions`: List of file extensions to process (e.g., `.mp4`, `.mkv`).
 *   `output_base`: Directory where converted videos will be saved.
-*   `recursive_depth`: Depth for scanning (-1 for unlimited, 0 for root only).
+*   `recursive_depth`: Depth for scanning (-1 or omitted = unlimited, 0 = root only).
 *   `scan_interval`: How often to periodically scan for new files (e.g., `5m`). Set to `0` to disable.
 *   `min_file_size`: Minimum file size in bytes (0 = no minimum).
 *   `max_file_size`: Maximum file size in bytes (0 = no maximum).

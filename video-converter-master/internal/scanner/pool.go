@@ -72,21 +72,21 @@ func (s *Scanner) ScanDirectoryParallelCtx(ctx context.Context, engines int) ([]
 		}
 	})
 
-	filesCh := make(chan string, 1024)
+	filesCh := make(chan candidate, 1024)
 	var wg sync.WaitGroup
 	var resMu sync.Mutex
 	var jobs []*models.Job
 
 	for range engines {
 		wg.Go(func() {
-			for path := range filesCh {
+			for file := range filesCh {
 				if ctx.Err() != nil {
 					// Keep draining so the feeder never blocks, but do no
 					// further work.
 					continue
 				}
 				processed.Add(1)
-				job, procErr := s.ProcessFile(path)
+				job, procErr := s.processFile(file.path, file.sharedStem)
 				if procErr != nil {
 					continue
 				}
@@ -115,10 +115,16 @@ func (s *Scanner) ScanDirectoryParallelCtx(ctx context.Context, engines int) ([]
 	return jobs, s.Stats(), nil
 }
 
+// candidate is a video file waiting to be processed by a scan engine.
+type candidate struct {
+	path       string
+	sharedStem bool // see Scanner.sharedStems
+}
+
 // feedFiles walks the collected directories and sends candidate video files
 // into filesCh. Non-video files are counted and skipped without any stat or
 // hash I/O. It stops early once ctx is canceled.
-func (s *Scanner) feedFiles(ctx context.Context, dirs []string, filesCh chan<- string) {
+func (s *Scanner) feedFiles(ctx context.Context, dirs []string, filesCh chan<- candidate) {
 	opts := s.GetOptions()
 	for _, dir := range dirs {
 		if ctx.Err() != nil {
@@ -129,6 +135,7 @@ func (s *Scanner) feedFiles(ctx context.Context, dirs []string, filesCh chan<- s
 			slog.Warn("Error reading directory", "path", dir, "error", readErr)
 			continue
 		}
+		sharedStems := s.sharedStems(entries)
 		for _, entry := range entries {
 			if entry.IsDir() {
 				continue
@@ -139,8 +146,7 @@ func (s *Scanner) feedFiles(ctx context.Context, dirs []string, filesCh chan<- s
 			}
 			// Pre-filter by extension: non-video files are skipped without any
 			// stat or hash I/O.
-			ext := strings.ToLower(filepath.Ext(name))
-			if !s.VideoExtensions[ext] {
+			if !s.isVideo(name) {
 				s.bump(func(st *ScanStats) { st.Files++ })
 				continue
 			}
@@ -150,7 +156,7 @@ func (s *Scanner) feedFiles(ctx context.Context, dirs []string, filesCh chan<- s
 			}
 			s.bump(func(st *ScanStats) { st.Videos++ })
 			select {
-			case filesCh <- fullPath:
+			case filesCh <- candidate{path: fullPath, sharedStem: sharedStems[stemOf(name)]}:
 			case <-ctx.Done():
 				return
 			}
