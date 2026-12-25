@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const keyJobs = "jobs"
+
 // captureLog returns what fn reports through slog.
 func captureLog(t *testing.T, fn func()) string {
 	t.Helper()
@@ -34,7 +36,7 @@ func TestStatusCountsCancelledJobs(t *testing.T) {
 }
 
 func TestJobsTableShowsCancelledJobs(t *testing.T) {
-	result := map[string]any{"count": 1.0, "jobs": []any{
+	result := map[string]any{"count": 1.0, keyJobs: []any{
 		map[string]any{"id": jobIDOne, "status": statusCancelled, "source_path": "/a.mp4"},
 	}}
 	if out := captureLog(t, func() { printJobsTable(result, "") }); !strings.Contains(out, jobIDOne) {
@@ -44,7 +46,7 @@ func TestJobsTableShowsCancelledJobs(t *testing.T) {
 
 func TestJobsCSVIsComplete(t *testing.T) {
 	want := []string{strings.Repeat("a", 16), "/videos/" + strings.Repeat("b", 80), strings.Repeat("c", 80), "2026-01-02T03:04:05Z"}
-	_, rows := jobsToCSV(map[string]any{"jobs": []any{map[string]any{
+	_, rows := jobsToCSV(map[string]any{keyJobs: []any{map[string]any{
 		"id": want[0], "source_path": want[1], "error_message": want[2], "created_at": want[3],
 	}}})
 	line := strings.Join(rows[0], ",")
@@ -56,7 +58,7 @@ func TestJobsCSVIsComplete(t *testing.T) {
 }
 
 func TestStatsCSVOrderIsStable(t *testing.T) {
-	_, rows := statsToCSV(map[string]any{"jobs": map[string]any{"pending": 1.0, "completed": 2.0, "failed": 3.0}})
+	_, rows := statsToCSV(map[string]any{keyJobs: map[string]any{statusPending: 1.0, statusCompleted: 2.0, statusFailed: 3.0}})
 	got := make([]string, 0, len(rows))
 	for _, row := range rows {
 		got = append(got, strings.Join(row, "="))

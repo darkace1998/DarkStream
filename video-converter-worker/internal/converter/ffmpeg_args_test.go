@@ -3,6 +3,7 @@ package converter
 import (
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -11,6 +12,15 @@ import (
 
 	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
+)
+
+const (
+	x264Args        = "-c:v libx264"
+	presetOption    = "-preset"
+	testPreset      = "fast"
+	testNVENC       = "h264_nvenc"
+	osWindows       = "windows"
+	ultrafastPreset = "ultrafast"
 )
 
 func TestBuildFFmpegCommandSettings(t *testing.T) {
@@ -22,33 +32,33 @@ func TestBuildFFmpegCommandSettings(t *testing.T) {
 	}{
 		"empty settings use the defaults of ffmpeg": {
 			cfg:    models.ConversionConfig{Codec: constants.CodecH264, AudioCodec: constants.AudioCodecAAC},
-			want:   []string{"-c:v libx264", "-c:a aac"},
-			absent: []string{"-vf", "-preset", "-b:v", "-b:a"},
+			want:   []string{x264Args, "-c:a aac"},
+			absent: []string{"-vf", presetOption, "-b:v", "-b:a"},
 		},
 		"hw_accel none wins over use_vulkan": {
 			cfg:    models.ConversionConfig{Codec: constants.CodecH264, UseVulkan: true, HWAccel: constants.HWAccelNone},
-			want:   []string{"-c:v libx264"},
+			want:   []string{x264Args},
 			absent: []string{"-hwaccel", "-init_hw_device"},
 		},
 		"another accelerator wins over use_vulkan": {
 			cfg:  models.ConversionConfig{Codec: constants.CodecH264, UseVulkan: true, HWAccel: constants.HWAccelCUDA},
-			want: []string{"-hwaccel cuda", "-c:v libx264"},
+			want: []string{"-hwaccel cuda", x264Args},
 		},
 		"vulkan has no av1 encoder": {
-			cfg:  models.ConversionConfig{Codec: constants.CodecAV1, UseVulkan: true, Preset: "ultrafast"},
-			want: []string{"-c:v libaom-av1", "-cpu-used 8"}, absent: []string{"-preset"},
+			cfg:  models.ConversionConfig{Codec: constants.CodecAV1, UseVulkan: true, Preset: ultrafastPreset},
+			want: []string{"-c:v libaom-av1", "-cpu-used 8"}, absent: []string{presetOption},
 		},
 		"vp9 speed is limited": {
-			cfg:  models.ConversionConfig{Codec: constants.CodecVP9, Preset: "ultrafast"},
-			want: []string{"-c:v libvpx-vp9", "-cpu-used 5"}, absent: []string{"-preset"},
+			cfg:  models.ConversionConfig{Codec: constants.CodecVP9, Preset: ultrafastPreset},
+			want: []string{"-c:v libvpx-vp9", "-cpu-used 5"}, absent: []string{presetOption},
 		},
 		"vaapi frames are uploaded to the gpu": {
-			cfg:    models.ConversionConfig{Codec: vaapi, TargetResolution: "1280x720", Preset: "fast"},
-			want:   []string{"-filter_hw_device enc", "-vf scale=1280x720,format=nv12,hwupload", "-c:v " + vaapi},
-			absent: []string{"-preset"},
+			cfg:    models.ConversionConfig{Codec: vaapi, TargetResolution: "1280x720", Preset: testPreset},
+			want:   []string{"-filter_hw_device enc", "-vf scale=1280x720" + scaleKeepAspect + ",format=nv12,hwupload", "-c:v " + vaapi},
+			absent: []string{presetOption},
 		},
 		"nvenc keeps the preset": {
-			cfg:  models.ConversionConfig{Codec: "h264_nvenc", Preset: "fast"},
+			cfg:  models.ConversionConfig{Codec: testNVENC, Preset: testPreset},
 			want: []string{"-c:v h264_nvenc", "-preset fast"}, absent: []string{"-vf"},
 		},
 	}
@@ -72,7 +82,7 @@ func TestBuildFFmpegCommandSettings(t *testing.T) {
 
 func TestUsesHardware(t *testing.T) {
 	fc := testConverter("ffmpeg")
-	for codec, want := range map[string]bool{"h264_nvenc": true, constants.CodecH264: false} {
+	for codec, want := range map[string]bool{testNVENC: true, constants.CodecH264: false} {
 		if got := fc.UsesHardware(&models.ConversionConfig{Codec: codec}); got != want {
 			t.Errorf("UsesHardware(%s) = %v", codec, got)
 		}
@@ -94,7 +104,7 @@ func TestTrackProgressWithUnknownDuration(t *testing.T) {
 }
 
 func TestMetadataUsesFirstDefaultStream(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == osWindows {
 		t.Skip("shell script stub requires a POSIX shell")
 	}
 	dir := t.TempDir()
@@ -113,5 +123,32 @@ echo '{"format":{"duration":"5"},"streams":[
 	}
 	if metadata.VideoCodec != constants.CodecH264 || metadata.Width != 640 {
 		t.Errorf("metadata = %+v", metadata)
+	}
+}
+
+// A portrait video must not be stretched to the landscape target resolution.
+func TestConversionKeepsAspectRatio(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	dir := t.TempDir()
+	job := &models.Job{ID: "j", SourcePath: filepath.Join(dir, "in.mkv"), OutputPath: filepath.Join(dir, "out.mp4")}
+	// #nosec G204 -- fixed arguments
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=90x160:r=10", job.SourcePath).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	cfg := &models.ConversionConfig{
+		TargetResolution: "640x360", Codec: constants.CodecH264, Preset: ultrafastPreset, AudioCodec: constants.AudioCodecAAC,
+	}
+	if err := testConverter(ffmpeg).ConvertVideo(job, cfg); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := NewMetadataExtractor(ffmpeg).GetVideoMetadata(job.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Width != 202 || metadata.Height != 360 {
+		t.Errorf("output is %dx%d, want 202x360", metadata.Width, metadata.Height)
 	}
 }

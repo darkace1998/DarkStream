@@ -11,7 +11,7 @@ Go workspace (`go.work`, Go 1.26) with four modules. Each module has its own
 replace directives.
 
 ```
-├── video-converter-common/    # Shared library: models/, utils/ (slog logging, URL, checksum, file), constants/
+├── video-converter-common/    # Shared library: models/, utils/ (slog logging, URL, checksum, file), constants/, configcheck/ (config validation for master + CLI)
 ├── video-converter-master/    # Coordinator: internal/{server,db,scanner,coordinator,config,notifier,metrics}, integration/ tests
 ├── video-converter-worker/    # Compute node: internal/{worker,converter,client,config}
 ├── video-converter-cli/       # Management CLI: commands/ (one file per subcommand + _test.go)
@@ -118,6 +118,7 @@ Admin/CLI (auth): `/api/status`, `/api/stats` (+`/stream` SSE), `/api/jobs`,
 `/api/server-settings`, `/api/scan-locations`, `GET /api/audit-log`,
 `POST /api/stream-token` (short-lived HMAC token for SSE, keeps the master
 key out of URLs).
+Worker tokens are refused on `/api/worker/settings|pause|resume` (master key only).
 Public: `/healthz`, `/readyz`, `/api/health`, `/metrics`, Web UI at `/`
 and `/ui/job?id=...` (job detail page).
 

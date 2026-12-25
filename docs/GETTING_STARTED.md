@@ -62,7 +62,7 @@ The Master node acts as the central coordinator, job queue manager, and state tr
    ```
    *Make sure these directories exist on the Master node.*
 
-   *(Optional) If you want to secure your cluster, set an `api_key` under the `server` block in `config.yaml`.*
+   *(Optional) If you want to secure your cluster, set an `api_key` under the `server` block in `config.yaml`. The master then also needs `tls_cert` and `tls_key`: it refuses to start with a key over plain HTTP.*
 
 4. Start the Master server:
    ```bash
@@ -82,7 +82,7 @@ Worker nodes connect to the Master coordinator to fetch and process jobs. Thanks
 2. Start the worker, pointing it to your Master server's URL:
    ```bash
    # If your master server has an api_key configured, provide it via the environment variable:
-   DARKSTREAM_API_KEY="your_api_key_here" ./worker -url http://localhost:8080
+   DARKSTREAM_API_KEY="your_api_key_here" ./worker -url https://localhost:8080
 
    # Or without auth:
    ./worker -url http://localhost:8080

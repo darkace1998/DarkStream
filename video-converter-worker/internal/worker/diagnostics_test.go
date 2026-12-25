@@ -17,7 +17,7 @@ func TestDiagnosticsHealthAndMetrics(t *testing.T) {
 		config: &models.WorkerConfig{},
 		ctx:    context.Background(),
 	}
-	w.config.Worker.ID = "worker-1"
+	w.config.Worker.ID = testWorkerID
 	w.config.Worker.HeartbeatInterval = 30 * time.Second
 	w.startTime = time.Now().Add(-2 * time.Minute)
 	w.lastHeartbeat = time.Now().Add(-10 * time.Second)
@@ -44,8 +44,8 @@ func TestDiagnosticsHealthAndMetrics(t *testing.T) {
 		t.Fatalf("failed to decode health payload: %v", err)
 	}
 
-	if snap.WorkerID != "worker-1" {
-		t.Fatalf("worker_id = %q, want %q", snap.WorkerID, "worker-1")
+	if snap.WorkerID != testWorkerID {
+		t.Fatalf("worker_id = %q, want %q", snap.WorkerID, testWorkerID)
 	}
 	if snap.Status != "healthy" {
 		t.Fatalf("status = %q, want healthy", snap.Status)

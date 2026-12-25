@@ -313,8 +313,7 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	err = s.configMgr.Update(&cfg)
 	if err != nil {
-		var validationErrs *config.ValidationErrors
-		if errors.As(err, &validationErrs) {
+		if validationErrs, ok := errors.AsType[*config.ValidationErrors](err); ok {
 			w.Header().Set("Content-Type", contentTypeJSON)
 			w.WriteHeader(http.StatusBadRequest)
 			encErr := json.NewEncoder(w).Encode(validationErrs)

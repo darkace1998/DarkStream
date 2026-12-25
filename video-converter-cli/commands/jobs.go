@@ -165,7 +165,6 @@ func jobsToCSV(result map[string]any) ([]string, [][]string) {
 	return headers, rows
 }
 
-//nolint:gocognit,cyclop // Table formatting with multiple job status types is inherently complex
 func printJobsTable(result map[string]any, filterStatus string) {
 	jobs, ok := result["jobs"].([]any)
 	if !ok || len(jobs) == 0 {

@@ -63,8 +63,6 @@ func NewMetadataExtractor(ffmpegPath string) *MetadataExtractor {
 
 // GetVideoMetadata extracts metadata from a video file using FFprobe
 // The sourcePath must be a validated path to an existing file
-//
-//nolint:cyclop // FFprobe output parsing with multiple format fallbacks is inherently complex
 func (me *MetadataExtractor) GetVideoMetadata(sourcePath string) (*models.VideoMetadata, error) {
 	// Validate source path exists and is a file
 	fileInfo, err := os.Stat(sourcePath)
@@ -127,39 +125,8 @@ func (me *MetadataExtractor) GetVideoMetadata(sourcePath string) (*models.VideoM
 		}
 	}
 
-	// Extract stream information, preferring default streams
-	var defaultVideoStream, defaultAudioStream *FFprobeStream
-	var firstVideoStream, firstAudioStream *FFprobeStream
-
-	for i := range probeResult.Streams {
-		stream := &probeResult.Streams[i]
-		switch stream.CodecType {
-		case "video":
-			if firstVideoStream == nil {
-				firstVideoStream = stream
-			}
-			if stream.Disposition.Default == 1 && defaultVideoStream == nil {
-				defaultVideoStream = stream
-			}
-		case "audio":
-			if firstAudioStream == nil {
-				firstAudioStream = stream
-			}
-			if stream.Disposition.Default == 1 && defaultAudioStream == nil {
-				defaultAudioStream = stream
-			}
-		}
-	}
-
-	// Use default stream if available, otherwise use first stream
-	videoStream := defaultVideoStream
-	if videoStream == nil {
-		videoStream = firstVideoStream
-	}
-	audioStream := defaultAudioStream
-	if audioStream == nil {
-		audioStream = firstAudioStream
-	}
+	videoStream := selectStream(probeResult.Streams, "video")
+	audioStream := selectStream(probeResult.Streams, "audio")
 
 	if videoStream != nil {
 		metadata.VideoCodec = videoStream.CodecName
@@ -172,6 +139,25 @@ func (me *MetadataExtractor) GetVideoMetadata(sourcePath string) (*models.VideoM
 	}
 
 	return metadata, nil
+}
+
+// selectStream returns the first default stream of a type, otherwise the first
+// one, or nil if there is none.
+func selectStream(streams []FFprobeStream, codecType string) *FFprobeStream {
+	var first *FFprobeStream
+	for i := range streams {
+		stream := &streams[i]
+		if stream.CodecType != codecType {
+			continue
+		}
+		if stream.Disposition.Default == 1 {
+			return stream
+		}
+		if first == nil {
+			first = stream
+		}
+	}
+	return first
 }
 
 // ApplyMetadataToJob copies metadata fields to a Job struct

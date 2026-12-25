@@ -47,7 +47,6 @@ type chunkUploadState struct {
 	total        int64
 	received     int64
 	offsets      map[int64]int64 // offset -> length
-	createdAt    time.Time
 	lastActivity time.Time
 
 	finishOnce sync.Once

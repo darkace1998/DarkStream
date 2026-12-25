@@ -19,6 +19,8 @@ import (
 	"github.com/darkace1998/video-converter-common/models"
 )
 
+const testWorkerID = "worker-1"
+
 // newJobTestWorker returns a worker with a fake ffmpeg that talks to handler.
 func newJobTestWorker(t *testing.T, handler http.HandlerFunc) *Worker {
 	t.Helper()
@@ -37,7 +39,7 @@ func newJobTestWorker(t *testing.T, handler http.HandlerFunc) *Worker {
 		}
 	}
 	cfg := &models.WorkerConfig{}
-	cfg.Worker.ID = "worker-1"
+	cfg.Worker.ID = testWorkerID
 	cfg.Worker.MasterURL = srv.URL
 	cfg.Worker.HeartbeatInterval = time.Hour
 	cfg.FFmpeg.Path = filepath.Join(dir, "ffmpeg")

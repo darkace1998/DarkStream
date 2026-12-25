@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	testOriginal  = "original"
-	testConverted = "converted"
-	otherWorkerID = "worker-2"
+	testOriginal   = "original"
+	testConverted  = "converted"
+	otherWorkerID  = "worker-2"
+	testUploadName = "output.mp4"
+	testMP4Name    = "a.mp4"
 )
 
 // newReplaceJob creates a claimed replace-source job for a.avi.
@@ -117,8 +119,8 @@ func TestReplaceSourceUpload(t *testing.T) {
 		want     []string
 	}{
 		"same extension":      {upload: "output.avi", want: []string{"a.avi"}},
-		"new extension":       {upload: "output.mp4", want: []string{"a.mp4"}},
-		"name already in use": {upload: "output.mp4", existing: "a.mp4", want: []string{"a.avi.mp4", "a.mp4"}},
+		"new extension":       {upload: testUploadName, want: []string{testMP4Name}},
+		"name already in use": {upload: testUploadName, existing: testMP4Name, want: []string{"a.avi.mp4", testMP4Name}},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

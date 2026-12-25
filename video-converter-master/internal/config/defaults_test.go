@@ -2,7 +2,6 @@ package config
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,7 +99,7 @@ func TestManagerUpdate_Rejections(t *testing.T) {
 			cfg := m.Get()
 			tc.change(cfg)
 			var verrs *ValidationErrors
-			require.True(t, errors.As(m.Update(cfg), &verrs))
+			require.ErrorAs(t, m.Update(cfg), &verrs)
 			require.Equal(t, tc.field, verrs.Errors[0].Field)
 		})
 	}

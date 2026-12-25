@@ -354,10 +354,14 @@ func (c *Coordinator) monitorWorkerHealth() {
 			}
 
 			for _, job := range staleJobs {
+				var startedAt time.Time
+				if job.StartedAt != nil {
+					startedAt = *job.StartedAt
+				}
 				slog.Warn("Stale job detected",
 					"job_id", job.ID,
 					"worker_id", job.WorkerID,
-					"started_at", job.StartedAt,
+					"started_at", startedAt,
 					"timeout", jobTimeout)
 
 				// Check if job has exceeded max retries

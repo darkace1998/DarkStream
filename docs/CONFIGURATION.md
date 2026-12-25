@@ -15,7 +15,7 @@ Workers can be started with just the master URL:
 
 If the master requires authentication, provide the API key via environment variable:
 ```bash
-DARKSTREAM_API_KEY="your_api_key_here" ./worker -url http://master:8080
+DARKSTREAM_API_KEY="your_api_key_here" ./worker -url https://master:8080
 ```
 
 ## Master Configuration (`config.yaml`)
@@ -45,6 +45,7 @@ environment > config file > defaults):
 | `DARKSTREAM_API_KEY` | `server.api_key` |
 | `DARKSTREAM_TLS_CERT` / `DARKSTREAM_TLS_KEY` | `server.tls_cert` / `server.tls_key` |
 | `DARKSTREAM_DB_PATH` | `database.path` |
+| `DARKSTREAM_WEBHOOK_SECRET` | `notifications.webhook_secret` |
 | `DARKSTREAM_LOG_LEVEL` (or `LOG_LEVEL`) | `logging.level` |
 | `DARKSTREAM_LOG_FORMAT` (or `LOG_FORMAT`) | `logging.format` |
 
@@ -90,7 +91,8 @@ endpoints in Kubernetes (see `deploy/k8s/`).
 *   `worker_tokens`: (Optional) Map of `worker_id` → per-worker bearer token. A token is
     accepted **only** on `/api/worker/*` routes and the actor is recorded as
     `worker:<id>` in the audit log, so you can tell workers apart. The master
-    `api_key` keeps working everywhere.
+    `api_key` keeps working everywhere. Pausing, resuming and configuring workers
+    needs the master key.
 *   `tls_cert`: Path to TLS certificate file (enables HTTPS when set).
 *   `tls_key`: Path to TLS private key file.
 
@@ -160,7 +162,7 @@ POST   /api/scan-locations?scan_now=<id>    # trigger an immediate scan
 | Field | Meaning |
 |---|---|
 | `id` / `name` | Slug (1-64 chars `[a-zA-Z0-9_-]`) and display name |
-| `root_path` / `output_base` | Source tree and output tree for this location |
+| `root_path` / `output_base` | Source tree and output tree for this location. `clip.avi` becomes `clip.mp4`; when several videos in a directory share a stem, the original extension is kept (`clip.avi.mp4`) |
 | `engines` | Parallel scan workers for this location (1-64, default 4) — match to the disk |
 | `hash_algo` | `sha1` (default, ~1 GB/s+ per scan engine even without SIMD) or `sha256` — hardware-accelerated (SHA-NI / AVX-512 / AVX2, picked at runtime; identical digests to standard SHA-256) and fastest on CPUs with SHA-NI. Workers infer the algorithm from the checksum length, so both work end-to-end for download verification |
 | `hash_mode` | `full` (default) hashes every changed video during the scan; `skip` never reads file contents at scan time (no source checksum, no content dedup) and relies on size+mtime change detection — fastest option for huge libraries on slow disks |
@@ -206,17 +208,20 @@ exported as `darkstream_scanner_scan_duration_seconds` and
 
 ### `conversion` (Maps to `MasterConfig.Conversion`)
 *Default conversion parameters applied to jobs.*
-*   `target_resolution`: (e.g., `1920x1080`).
+*   `target_resolution`: (e.g., `1920x1080`). The video is fitted into this size and
+    keeps its aspect ratio: a 1080x1920 portrait video becomes 608x1080.
 *   `codec`: Video codec (e.g., `h264`).
 *   `bitrate`: Video bitrate (e.g., `5M`).
-*   `preset`: FFmpeg encoding preset (e.g., `fast`, `ultrafast`).
+*   `preset`: FFmpeg encoding preset (e.g., `fast`, `ultrafast`). For VP9 and AV1 it is
+    translated to the matching `-cpu-used` speed.
 *   `audio_codec`: Audio codec (e.g., `aac`).
 *   `audio_bitrate`: Audio bitrate (e.g., `128k`).
-*   `output_format`: Output container format (e.g., `mp4`, `mkv`).
+*   `output_format`: Output container format (e.g., `mp4`, `mkv`). `avi` cannot hold Opus
+    audio, and `webm` needs VP9/AV1 video with Opus/Vorbis audio.
 *   `hw_accel`: Hardware decode acceleration handed to ffmpeg's `-hwaccel`:
     `auto` (detect once per worker: NVIDIA CUDA > VAAPI > QSV > Vulkan, recommended),
     `cuda`, `vaapi`, `qsv`, `vulkan`, `none` (software), or empty for the legacy
-    `worker_defaults.use_vulkan` behavior. Also selectable in the Web UI Configuration
+    `worker_defaults.use_vulkan` behavior (any other value wins over `use_vulkan`). Also selectable in the Web UI Configuration
     tab. If a hardware-accelerated conversion fails, the worker automatically retries
     once with software encoding instead of failing the job. Hardware *encoder* codecs
     (e.g. `h264_nvenc`, `hevc_qsv`, `h264_vaapi`) are passed through to ffmpeg unchanged.
@@ -224,7 +229,7 @@ exported as `darkstream_scanner_scan_duration_seconds` and
 ### `worker_defaults` (Maps to `MasterConfig.WorkerDefaults`)
 *These settings are automatically pushed to workers when they connect.*
 *   `concurrency`: Number of concurrent jobs per worker (Default: 3).
-*   `heartbeat_interval`: Frequency of worker heartbeats (e.g., `30s`).
+*   `heartbeat_interval`: Frequency of worker heartbeats (e.g., `30s`), at most `60s`.
 *   `job_check_interval`: Frequency of polling for new jobs (e.g., `5s`).
 *   `job_timeout`: Maximum time allowed for a single job (e.g., `2h`).
 *   `max_api_requests_per_min`: Rate limit for API calls to master (Default: 60).
@@ -234,7 +239,7 @@ exported as `darkstream_scanner_scan_duration_seconds` and
 *   `upload_timeout`: Timeout for uploading converted videos (Default: 30m).
 *   `max_cache_size`: Maximum local cache size on the worker (Default: 10GB).
 *   `cache_cleanup_age`: Age after which cached files are cleaned up (Default: 24h).
-*   `bandwidth_limit`: Bandwidth limit in bytes per second (0 = unlimited).
+*   `bandwidth_limit`: Bandwidth limit in bytes per second for all transfers of a worker together (0 = unlimited).
 *   `enable_resume_download`: Enable resume support for downloads.
 *   `use_vulkan`: Enable Vulkan GPU acceleration if available.
 *   `ffmpeg_timeout`: Timeout specifically for the FFmpeg process.
@@ -263,7 +268,7 @@ See `video-converter-worker/config.yaml.example` for a complete example.
 *   `token`: Per-worker bearer token from the master's `server.worker_tokens` map;
     takes precedence over `api_key`. Prefer the `DARKSTREAM_WORKER_TOKEN`
     environment variable (also used for the initial config fetch in `-url` mode).
-*   `heartbeat_interval`: Frequency of worker heartbeats (e.g., `30s`).
+*   `heartbeat_interval`: Frequency of worker heartbeats (e.g., `30s`), at most `60s`.
 *   `job_check_interval`: Frequency of polling for new jobs (e.g., `5s`).
 *   `job_timeout`: Maximum time allowed for a single job (e.g., `2h`).
 *   `max_api_requests_per_min`: Rate limit for API calls to master (0 = unlimited).
@@ -287,7 +292,7 @@ See `video-converter-worker/config.yaml.example` for a complete example.
     automatically falls back to the single-stream multipart upload.
 *   `max_cache_size`: Local override for maximum cache size.
 *   `cache_cleanup_age`: Age after which cached files are cleaned up (e.g., `24h`).
-*   `bandwidth_limit`: Limit network bandwidth usage (bytes per second, 0 = unlimited).
+*   `bandwidth_limit`: Limit network bandwidth usage of all transfers together (bytes per second, 0 = unlimited).
 *   `enable_resume_download`: Enable resume support for interrupted downloads.
 
 ### `ffmpeg` (Maps to `WorkerConfig.FFmpeg`)
@@ -306,17 +311,20 @@ See `video-converter-worker/config.yaml.example` for a complete example.
 
 ### `conversion` (Maps to `WorkerConfig.Conversion`)
 *Note: Conversion settings in the worker config are deprecated. Settings are pulled dynamically from the master server. These are only used as a fallback.*
-*   `target_resolution`: (e.g., `1920x1080`).
+*   `target_resolution`: (e.g., `1920x1080`). The video is fitted into this size and
+    keeps its aspect ratio: a 1080x1920 portrait video becomes 608x1080.
 *   `codec`: Video codec (e.g., `h264`).
 *   `bitrate`: Video bitrate (e.g., `5M`).
-*   `preset`: FFmpeg encoding preset (e.g., `fast`, `ultrafast`).
+*   `preset`: FFmpeg encoding preset (e.g., `fast`, `ultrafast`). For VP9 and AV1 it is
+    translated to the matching `-cpu-used` speed.
 *   `audio_codec`: Audio codec (e.g., `aac`).
 *   `audio_bitrate`: Audio bitrate (e.g., `128k`).
-*   `output_format`: Output container format (e.g., `mp4`, `mkv`).
+*   `output_format`: Output container format (e.g., `mp4`, `mkv`). `avi` cannot hold Opus
+    audio, and `webm` needs VP9/AV1 video with Opus/Vorbis audio.
 *   `hw_accel`: Hardware decode acceleration handed to ffmpeg's `-hwaccel`:
     `auto` (detect once per worker: NVIDIA CUDA > VAAPI > QSV > Vulkan, recommended),
     `cuda`, `vaapi`, `qsv`, `vulkan`, `none` (software), or empty for the legacy
-    `worker_defaults.use_vulkan` behavior. Also selectable in the Web UI Configuration
+    `worker_defaults.use_vulkan` behavior (any other value wins over `use_vulkan`). Also selectable in the Web UI Configuration
     tab. If a hardware-accelerated conversion fails, the worker automatically retries
     once with software encoding instead of failing the job. Hardware *encoder* codecs
     (e.g. `h264_nvenc`, `hevc_qsv`, `h264_vaapi`) are passed through to ffmpeg unchanged.

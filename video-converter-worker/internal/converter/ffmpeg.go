@@ -372,7 +372,7 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 	// -progress writes machine-readable key=value blocks to stderr; -nostats
 	// suppresses the human-oriented status line, which is redrawn with bare
 	// carriage returns and would otherwise run together into one endless line.
-	args := []string{"-nostdin", "-nostats", "-progress", "pipe:2"}
+	args := []string{"-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:2"}
 	hwaccel := fc.resolveHWAccel(cfg, log)
 	// use_vulkan also selects the Vulkan encoder, but an explicit hw_accel
 	// ("none", "cuda", ...) takes precedence over that legacy flag.
@@ -406,7 +406,9 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 	// Settings left empty keep FFmpeg's default; FFmpeg rejects empty values.
 	var filters []string
 	if cfg.TargetResolution != "" {
-		filters = append(filters, "scale="+cfg.TargetResolution)
+		// Fit into the target size: scaling to it exactly would stretch videos
+		// with another aspect ratio. Most encoders need even dimensions.
+		filters = append(filters, "scale="+cfg.TargetResolution+scaleKeepAspect)
 	}
 	if uploadFilter != "" {
 		filters = append(filters, uploadFilter)
@@ -436,6 +438,8 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 
 	return args
 }
+
+const scaleKeepAspect = ":force_original_aspect_ratio=decrease:force_divisible_by=2"
 
 // hwUploadFilter moves frames into GPU memory, the only input VAAPI and Vulkan
 // encoders accept. NVENC and QSV take frames from system memory.

@@ -178,12 +178,7 @@ func (cm *CacheManager) Cleanup() error {
 		}
 	}
 
-	// Remove the directories of crashed jobs too; os.Remove keeps non-empty ones.
-	for dir := range emptied {
-		if dir != filepath.Clean(cm.cachePath) && !cm.isProtected(dir) {
-			_ = os.Remove(dir)
-		}
-	}
+	cm.removeEmptyDirs(emptied)
 
 	// Subtract only what this cleanup removed rather than overwriting with the
 	// pre-scan total. The scan at the top of Cleanup runs without the lock, so an
@@ -205,6 +200,16 @@ func (cm *CacheManager) Cleanup() error {
 	}
 
 	return nil
+}
+
+// removeEmptyDirs removes the directories left behind by crashed jobs; os.Remove
+// keeps the ones that still have content.
+func (cm *CacheManager) removeEmptyDirs(dirs map[string]bool) {
+	for dir := range dirs {
+		if dir != filepath.Clean(cm.cachePath) && !cm.isProtected(dir) {
+			_ = os.Remove(dir)
+		}
+	}
 }
 
 // AddFile records a new file being added to the cache

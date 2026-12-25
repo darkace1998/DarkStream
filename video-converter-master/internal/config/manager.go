@@ -443,7 +443,7 @@ func validateAudioConfig(cfg *ActiveConfig) []ValidationError {
 
 	if cfg.Audio.Codec != "" && !validAudioCodecs[cfg.Audio.Codec] {
 		errors = append(errors, ValidationError{
-			Field:   "audio.codec",
+			Field:   fieldAudioCodec,
 			Message: "must be one of: aac, mp3, opus, vorbis",
 		})
 	}
@@ -473,13 +473,15 @@ func validateOutputConfig(cfg *ActiveConfig) []ValidationError {
 	return errors
 }
 
+const fieldAudioCodec = "audio.codec" // as reported in validation errors
+
 // validateContainerCodecs rejects codec choices the output container cannot
 // hold, because every job would fail: WebM takes only VP8/VP9/AV1 video with
 // Vorbis/Opus audio, and ffmpeg cannot write Opus to AVI. The check applies to
 // updates only, a stored configuration is still loaded as it is.
 func validateContainerCodecs(cfg *ActiveConfig) []ValidationError {
 	if cfg.Output.Format == constants.FormatAVI && cfg.Audio.Codec == constants.AudioCodecOPUS {
-		return []ValidationError{{Field: "audio.codec", Message: "avi output does not support opus"}}
+		return []ValidationError{{Field: fieldAudioCodec, Message: "avi output does not support opus"}}
 	}
 	if cfg.Output.Format != constants.FormatWebM {
 		return nil
@@ -494,7 +496,7 @@ func validateContainerCodecs(cfg *ActiveConfig) []ValidationError {
 	}
 	if cfg.Audio.Codec != constants.AudioCodecOPUS && cfg.Audio.Codec != constants.AudioCodecVorbis {
 		errors = append(errors, ValidationError{
-			Field:   "audio.codec",
+			Field:   fieldAudioCodec,
 			Message: "webm output requires opus or vorbis",
 		})
 	}

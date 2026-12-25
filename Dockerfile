@@ -109,7 +109,8 @@ RUN mkdir -p /mnt/storage/videos /mnt/storage/converted /app/db \
     && grep -q 'path: /app/db/jobs.db' config.yaml
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD curl -fsS http://localhost:8080/healthz || exit 1
+    CMD curl -fsS "http://localhost:${DARKSTREAM_SERVER_PORT:-8080}/healthz" \
+        || curl -fsSk "https://localhost:${DARKSTREAM_SERVER_PORT:-8080}/healthz" || exit 1
 
 # Expose HTTP API port (default 8080)
 EXPOSE 8080
@@ -189,7 +190,6 @@ WORKDIR /app
 # Copy all binaries, example configs and the all-in-one entrypoint
 COPY --from=builder /build/bin/* .
 COPY --from=builder /build/video-converter-master/config.yaml.example ./config-master.yaml
-COPY --from=builder /build/video-converter-worker/config.yaml.example ./config-worker.yaml
 COPY docker/entrypoint-all-in-one.sh ./entrypoint-all-in-one.sh
 
 # Create necessary directories; keep the job database on the /app/db volume

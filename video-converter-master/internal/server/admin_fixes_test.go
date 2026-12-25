@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +20,7 @@ import (
 func TestWorkerTokenIsNoAdminCredential(t *testing.T) {
 	srv := newTestServer(t)
 	srv.apiKey = testAPIKey
-	srv.workerTokens = map[string]string{testWorkerID: "tok-1"}
+	srv.workerTokens = map[string]string{testWorkerID: testWorkerToken1}
 	for path, want := range map[string]bool{
 		"/api/worker/config":    true,
 		"/api/worker/heartbeat": true,
@@ -30,7 +31,7 @@ func TestWorkerTokenIsNoAdminCredential(t *testing.T) {
 		"/api/config":           false,
 	} {
 		req := httptest.NewRequest(http.MethodGet, path+"?worker_id="+testWorkerID, nil)
-		req.Header.Set("Authorization", "Bearer tok-1")
+		req.Header.Set("Authorization", "Bearer "+testWorkerToken1)
 		if _, ok := srv.authenticateAPICall(req); ok != want {
 			t.Errorf("%s accepts a worker token: %v, want %v", path, ok, want)
 		}
@@ -76,6 +77,30 @@ func TestUpdatePriorityRequiresPriority(t *testing.T) {
 	job, err := srv.db.GetJobByID("j")
 	require.NoError(t, err)
 	require.Equal(t, 7, job.Priority)
+}
+
+func TestListJobsCoversEveryStatus(t *testing.T) {
+	srv := newTestServer(t)
+	for _, status := range []string{statusCompleted, statusCancelled, statusFailed, statusProcessing, statusPending} {
+		require.NoError(t, srv.db.CreateJob(&models.Job{ID: status, SourcePath: "/" + status, OutputPath: "/o", Status: status}))
+	}
+	list := func(query string) []string {
+		rec := httptest.NewRecorder()
+		srv.ListJobs(rec, httptest.NewRequest(http.MethodGet, "/api/jobs"+query, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Jobs []models.Job `json:"jobs"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		ids := make([]string, 0, len(resp.Jobs))
+		for i := range resp.Jobs {
+			ids = append(ids, resp.Jobs[i].ID)
+		}
+		return ids
+	}
+	require.Equal(t, []string{statusPending, statusProcessing, statusFailed, statusCancelled, statusCompleted}, list(""))
+	require.Equal(t, []string{statusPending, statusProcessing}, list("?limit=2"))
+	require.Equal(t, []string{statusCompleted}, list("?status=completed"))
 }
 
 func TestDefaultOutputPathUsesMatchingLocation(t *testing.T) {
@@ -127,19 +152,19 @@ func TestDashboardHidesServerPathsFromVisitors(t *testing.T) {
 func TestRateLimiterKeepsFractionalTime(t *testing.T) {
 	rl := newRateLimiter()
 	defer rl.stop()
-	const rate = 100 * time.Millisecond
-	require.True(t, rl.allow("ip", 1, rate))
-	require.False(t, rl.allow("ip", 1, rate))
+	const rate = time.Minute / rateLimitPerMinute
+	require.True(t, rl.allow("ip", 1))
+	require.False(t, rl.allow("ip", 1))
 
 	// 1.9 intervals have passed: one token, and 0.9 towards the next one.
 	rl.mu.Lock()
-	rl.requestCounts["ip"].lastRefill = time.Now().Add(-190 * time.Millisecond)
+	rl.requestCounts["ip"].lastRefill = time.Now().Add(-rate * 19 / 10)
 	rl.mu.Unlock()
-	require.True(t, rl.allow("ip", 1, rate))
+	require.True(t, rl.allow("ip", 1))
 	rl.mu.Lock()
 	since := time.Since(rl.requestCounts["ip"].lastRefill)
 	rl.mu.Unlock()
-	require.GreaterOrEqual(t, since, 90*time.Millisecond)
+	require.GreaterOrEqual(t, since, rate*9/10)
 }
 
 // A signal can arrive before the server is up; Start must not block then.

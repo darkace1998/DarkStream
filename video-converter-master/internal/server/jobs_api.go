@@ -378,33 +378,29 @@ func (s *Server) ListJobs(w http.ResponseWriter, r *http.Request) {
 		limit = parsedLimit
 	}
 
-	var jobs []*models.Job
-	var err error
-
+	// Without a filter all jobs are listed, those that still matter first.
+	statuses := []string{statusPending, statusProcessing, statusFailed, statusCancelled, statusCompleted}
 	if status != "" {
-		// Validate status value
-		validStatuses := []string{statusPending, statusProcessing, statusCompleted, statusFailed, statusCancelled}
-		if !slices.Contains(validStatuses, status) {
+		if !slices.Contains(statuses, status) {
 			http.Error(w, "Invalid status parameter. Valid values: pending, processing, completed, failed, cancelled", http.StatusBadRequest)
 			return
 		}
-		jobs, err = s.db.GetJobsByStatus(status, limit)
-	} else {
-		// Get all jobs (pending first as most relevant)
-		jobs, err = s.db.GetJobsByStatus(statusPending, limit)
-		if err == nil {
-			// Also get processing and failed jobs
-			processingJobs, _ := s.db.GetJobsByStatus(statusProcessing, limit)
-			failedJobs, _ := s.db.GetJobsByStatus(statusFailed, limit)
-			jobs = append(jobs, processingJobs...)
-			jobs = append(jobs, failedJobs...)
-		}
+		statuses = []string{status}
 	}
 
-	if err != nil {
-		slog.Error("Failed to list jobs", "error", err)
-		http.Error(w, "Internal error", http.StatusInternalServerError)
-		return
+	jobs := make([]*models.Job, 0)
+	for _, st := range statuses {
+		remaining := limit - len(jobs)
+		if remaining == 0 {
+			break
+		}
+		found, err := s.db.GetJobsByStatus(st, remaining)
+		if err != nil {
+			slog.Error("Failed to list jobs", "error", err)
+			http.Error(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		jobs = append(jobs, found...)
 	}
 
 	w.Header().Set("Content-Type", contentTypeJSON)
@@ -412,7 +408,7 @@ func (s *Server) ListJobs(w http.ResponseWriter, r *http.Request) {
 		fieldJobs:  jobs,
 		fieldCount: len(jobs),
 	}
-	err = json.NewEncoder(w).Encode(response)
+	err := json.NewEncoder(w).Encode(response)
 	if err != nil {
 		slog.Error("Failed to encode jobs response", "error", err)
 		return

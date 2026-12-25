@@ -19,6 +19,7 @@ import (
 const (
 	testFormFieldVideo = "video"
 	testCodecH264      = "h264"
+	testWorkerID       = "worker-1"
 )
 
 func TestReportJobLogSendsTailInBody(t *testing.T) {
@@ -38,7 +39,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	mc.SetToken("worker-token-1")
 
 	tail := "line1\nline2\nerror: boom\n"
@@ -51,7 +52,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 	if gotBody["log_tail"] != tail {
 		t.Errorf("log_tail = %q, want the multi-line tail intact", gotBody["log_tail"])
 	}
-	if gotBody["job_id"] != "job-9" || gotBody["worker_id"] != "worker-1" {
+	if gotBody["job_id"] != "job-9" || gotBody["worker_id"] != testWorkerID {
 		t.Errorf("payload ids wrong: %+v", gotBody)
 	}
 	if gotAuth != "Bearer worker-token-1" {
@@ -72,7 +73,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 		http.Error(w, "no", http.StatusForbidden)
 	}))
 	defer srv2.Close()
-	mc2 := New(srv2.URL, "worker-1", false)
+	mc2 := New(srv2.URL, testWorkerID, false)
 	if err := mc2.ReportJobLog("job-9", "x"); err == nil {
 		t.Error("expected error for 403 response")
 	}
@@ -88,7 +89,7 @@ func TestReportJobFailedSendsLogTail(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	if err := mc.ReportJobFailed("job-5", "ffmpeg exploded", "tail\nlines"); err != nil {
 		t.Fatalf("ReportJobFailed: %v", err)
 	}
@@ -117,7 +118,7 @@ func TestConfigFetcherCachesAndPrefersWorkerToken(t *testing.T) {
 
 	cf := NewConfigFetcherWithOptions(srv.URL, time.Hour, 1, time.Millisecond)
 	cf.SetAPIKey("master-key")
-	cf.SetToken("worker-1", "worker-token-1")
+	cf.SetToken(testWorkerID, "worker-token-1")
 
 	cfg, err := cf.FetchConfig()
 	if err != nil {

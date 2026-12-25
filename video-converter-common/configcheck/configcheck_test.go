@@ -9,6 +9,7 @@ import (
 func TestValidate(t *testing.T) {
 	const locations = "scanner:\n  locations:\n    - id: a\n      root_path: /a\n"
 	const simple = "scanner:\n  root_path: /a\n  output_base: /b\n"
+	const yamlError = "YAML parsing error"
 	tests := map[string]struct {
 		configType, content string
 		want                string // part of the expected problem, empty if valid
@@ -20,9 +21,9 @@ func TestValidate(t *testing.T) {
 		"no scanner":                      {TypeMaster, "server:\n  port: 8080\n", "root_path or locations"},
 		"api key without tls":             {TypeMaster, simple + "server:\n  api_key: k\n", "requires tls_cert"},
 		"invalid port":                    {TypeMaster, simple + "server:\n  port: 70000\n", "server port"},
-		"unknown field":                   {TypeMaster, simple + "bogus: 1\n", "YAML parsing error"},
-		"broken yaml":                     {TypeMaster, "server: [port: root_path:", "YAML parsing error"},
-		"wrong type":                      {TypeMaster, simple + "server:\n  port: abc\n", "YAML parsing error"},
+		"unknown field":                   {TypeMaster, simple + "bogus: 1\n", yamlError},
+		"broken yaml":                     {TypeMaster, "server: [port: root_path:", yamlError},
+		"wrong type":                      {TypeMaster, simple + "server:\n  port: abc\n", yamlError},
 		"empty":                           {TypeMaster, " \n", "Empty"},
 		"worker":                          {TypeWorker, "worker:\n  id: w\n  master_url: http://m\n", ""},
 		"worker without id":               {TypeWorker, "worker:\n  master_url: http://m\n", "Worker ID"},

@@ -33,7 +33,7 @@ func TestChunkedUploadDescribesTheFile(t *testing.T) {
 	fake := newFakeChunkMaster(100)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		if query.Get("worker_id") != "worker-1" || query.Get("output_ext") != ".mkv" {
+		if query.Get("worker_id") != testWorkerID || query.Get("output_ext") != ".mkv" {
 			t.Errorf("query = %s", r.URL.RawQuery)
 		}
 		if r.ContentLength <= 0 {
@@ -49,7 +49,7 @@ func TestChunkedUploadDescribesTheFile(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	mc.SetChunkSize(40)
 	last := int64(0)
 	err := mc.UploadConvertedVideoChunked("job", writeTestFile(t, "output.mkv", 100),
@@ -72,7 +72,7 @@ func TestChunkedUploadStopsAfterPermanentError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	mc.SetChunkSize(1)
 	err := mc.UploadConvertedVideoChunked("job", writeTestFile(t, "output.mp4", 500), nil, nil)
 	if !isPermanentHTTPError(err) {
@@ -89,7 +89,7 @@ func TestChunkedUploadMustBeCompleted(t *testing.T) {
 		_, _ = w.Write([]byte(`{"complete":false}`))
 	}))
 	defer srv.Close()
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	if mc.UploadConvertedVideoChunked("job", writeTestFile(t, "output.mp4", 10), nil, nil) == nil {
 		t.Error("an upload the master never completed was reported as successful")
 	}
@@ -97,14 +97,14 @@ func TestChunkedUploadMustBeCompleted(t *testing.T) {
 
 func TestTransfersNameTheWorker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("worker_id") != "worker-1" {
+		if r.URL.Query().Get("worker_id") != testWorkerID {
 			t.Errorf("%s has no worker_id", r.URL)
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	if err := mc.DownloadSourceVideo("job", filepath.Join(t.TempDir(), "in.mp4")); err != nil {
 		t.Error(err)
 	}
@@ -125,7 +125,7 @@ func TestReportJobFailedDuringShutdownRetries(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	mc.SetContext(ctx)
 	if err := mc.ReportJobFailed("job", "worker stopped", ""); err != nil || calls.Load() != 2 {
 		t.Errorf("err = %v after %d calls", err, calls.Load())
@@ -134,7 +134,7 @@ func TestReportJobFailedDuringShutdownRetries(t *testing.T) {
 
 // The limit applies to all transfers together, not to each of them.
 func TestBandwidthLimitIsShared(t *testing.T) {
-	mc := New("http://localhost", "worker-1", false)
+	mc := New("http://localhost", testWorkerID, false)
 	mc.SetBandwidthLimit(100_000)
 	start := time.Now()
 	var wg sync.WaitGroup

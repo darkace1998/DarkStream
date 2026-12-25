@@ -1,6 +1,7 @@
 # Worker configuration template. Mounted as worker-config.yaml.tpl and rendered
-# by the DaemonSet entrypoint, which substitutes __MASTER_API_KEY__ (from the
-# Secret) and __WORKER_ID__ (from the node name) before starting the worker.
+# by the DaemonSet entrypoint, which substitutes __WORKER_ID__ (the node name)
+# before starting the worker. The API key comes from the Secret via the
+# DARKSTREAM_API_KEY env var.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,11 +12,6 @@ data:
     worker:
       id: "__WORKER_ID__"
       master_url: "https://darkstream-master.darkstream.svc.cluster.local:8443"
-      api_key: "__MASTER_API_KEY__"
-      # Per-worker token from the master's server.worker_tokens (optional;
-      # takes precedence over api_key on /api/worker/* and is bound to this
-      # worker's id server-side). Falls back to api_key when empty.
-      token: "__WORKER_TOKEN__"
       concurrency: 2
       heartbeat_interval: "30s"
       job_check_interval: "5s"
@@ -31,7 +27,7 @@ data:
       # Chunked parallel upload of converted files (master reassembles).
       # 0 disables it and falls back to a single-stream multipart upload.
       chunk_size: 33554432 # 32 MiB
-      max_cache_size: 21474836480 # 20 GiB
+      max_cache_size: 10737418240 # 10 GiB, below the sizeLimit of the cache volume
       cache_cleanup_age: "24h"
       bandwidth_limit: 0 # bytes/sec, 0 = unlimited
       enable_resume_download: true

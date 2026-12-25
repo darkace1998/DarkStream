@@ -47,7 +47,8 @@ func (rl *rateLimiter) cleanup() {
 	}
 }
 
-func (rl *rateLimiter) allow(ip string, maxTokens int, refillRate time.Duration) bool {
+func (rl *rateLimiter) allow(ip string, maxTokens int) bool {
+	const refillRate = time.Minute / rateLimitPerMinute
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -117,7 +118,7 @@ func (s *Server) rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		// heartbeats and per-job progress reports for every concurrent job, and
 		// several workers may share one address behind NAT, so the budget has to
 		// leave room for that; it only exists to stop runaway clients.
-		if !s.rateLimiter.allow(ip, rateLimitBurst, time.Minute/rateLimitPerMinute) {
+		if !s.rateLimiter.allow(ip, rateLimitBurst) {
 			slog.Warn("Rate limit exceeded", "ip", ip, "path", r.URL.Path)
 			w.Header().Set("Retry-After", "60")
 			w.Header().Set("Content-Type", contentTypeJSON)
