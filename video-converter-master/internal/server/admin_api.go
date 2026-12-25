@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,8 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/darkace1998/video-converter-common/models"
-	"gopkg.in/yaml.v3"
+	"github.com/darkace1998/video-converter-common/configcheck"
 )
 
 // ValidateConfig handles validating a configuration file
@@ -40,7 +38,7 @@ func (s *Server) ValidateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	errors := validateConfigContent(configType, body)
+	errors := configcheck.Validate(configType, body)
 
 	w.Header().Set("Content-Type", contentTypeJSON)
 	response := map[string]any{
@@ -63,91 +61,6 @@ func parseInt(s string) (int, error) {
 		return 0, fmt.Errorf("failed to parse integer: %w", err)
 	}
 	return n, nil
-}
-
-// validateConfigContent validates config YAML content
-func validateConfigContent(configType string, content []byte) []string {
-	var errors []string
-
-	// Basic YAML structure check
-	if len(content) == 0 {
-		return []string{"Empty configuration"}
-	}
-
-	// Type-specific validation
-	switch configType {
-	case "master":
-		var cfg models.MasterConfig
-		dec := yaml.NewDecoder(bytes.NewReader(content))
-		dec.KnownFields(true)
-		err := dec.Decode(&cfg)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("YAML parsing error: %v", err))
-			return errors
-		}
-
-		errors = append(errors, validateMasterContent(&cfg)...)
-
-	case "worker":
-		var cfg models.WorkerConfig
-		dec := yaml.NewDecoder(bytes.NewReader(content))
-		dec.KnownFields(true)
-		err := dec.Decode(&cfg)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("YAML parsing error: %v", err))
-			return errors
-		}
-
-		// Validate required fields
-		if cfg.Worker.ID == "" {
-			errors = append(errors, "Worker ID is required")
-		}
-		if cfg.Worker.MasterURL == "" {
-			errors = append(errors, "Worker master_url is required")
-		}
-		if cfg.Worker.Concurrency <= 0 {
-			errors = append(errors, "Worker concurrency must be positive")
-		}
-	}
-
-	return errors
-}
-
-// validateMasterContent checks a master config the way the master would use it:
-// everything that has a default may be left out (0/empty).
-func validateMasterContent(cfg *models.MasterConfig) []string {
-	var problems []string
-	if cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
-		problems = append(problems, "Invalid server port (must be 1-65535)")
-	}
-	if (cfg.Server.TLSCert == "") != (cfg.Server.TLSKey == "") {
-		problems = append(problems, "server.tls_cert and server.tls_key must be set together")
-	} else if cfg.Server.APIKey != "" && cfg.Server.TLSCert == "" {
-		problems = append(problems, "server.api_key requires tls_cert and tls_key")
-	}
-	if cfg.Scanner.Locations == nil {
-		if cfg.Scanner.RootPath == "" {
-			problems = append(problems, "Scanner root_path or locations is required")
-		}
-		if cfg.Scanner.OutputBase == "" && !cfg.Scanner.ReplaceSource {
-			problems = append(problems, "Scanner output_base is required")
-		}
-	}
-	seen := make(map[string]bool)
-	for i := range cfg.Scanner.Locations {
-		loc := &cfg.Scanner.Locations[i]
-		if loc.ID == "" || seen[loc.ID] {
-			problems = append(problems, fmt.Sprintf("Scanner location %d needs a unique id", i+1))
-		}
-		seen[loc.ID] = true
-		if loc.RootPath == "" {
-			problems = append(problems, fmt.Sprintf("Scanner location %q: root_path is required", loc.ID))
-		}
-		if loc.OutputBase == "" && !loc.ReplaceSource {
-			problems = append(problems, fmt.Sprintf("Scanner location %q: output_base is required", loc.ID))
-		}
-	}
-	return problems
 }
 
 // handleConfig routes GET/POST requests to appropriate config handlers

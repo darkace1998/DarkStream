@@ -474,10 +474,13 @@ func validateOutputConfig(cfg *ActiveConfig) []ValidationError {
 }
 
 // validateContainerCodecs rejects codec choices the output container cannot
-// hold. Only WebM is this strict: ffmpeg refuses anything but VP8/VP9/AV1 video
-// with Vorbis/Opus audio, so every job would fail. The check applies to updates
-// only, a stored configuration is still loaded as it is.
+// hold, because every job would fail: WebM takes only VP8/VP9/AV1 video with
+// Vorbis/Opus audio, and ffmpeg cannot write Opus to AVI. The check applies to
+// updates only, a stored configuration is still loaded as it is.
 func validateContainerCodecs(cfg *ActiveConfig) []ValidationError {
+	if cfg.Output.Format == constants.FormatAVI && cfg.Audio.Codec == constants.AudioCodecOPUS {
+		return []ValidationError{{Field: "audio.codec", Message: "avi output does not support opus"}}
+	}
 	if cfg.Output.Format != constants.FormatWebM {
 		return nil
 	}

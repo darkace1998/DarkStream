@@ -88,6 +88,10 @@ func TestManagerUpdate_Rejections(t *testing.T) {
 		"heartbeat above limit":    {func(c *ActiveConfig) { c.Worker.HeartbeatInterval = constants.WorkerOfflineSeconds }, "worker.heartbeat_interval"},
 		"negative bandwidth":       {func(c *ActiveConfig) { c.Worker.BandwidthLimit = -1 }, "worker.bandwidth_limit"},
 		"webm with h264":           {func(c *ActiveConfig) { c.Output.Format = constants.FormatWebM }, "video.codec"},
+		"avi with opus": {func(c *ActiveConfig) {
+			c.Output.Format = constants.FormatAVI
+			c.Audio.Codec = constants.AudioCodecOPUS
+		}, "audio.codec"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

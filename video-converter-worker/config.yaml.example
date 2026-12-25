@@ -3,7 +3,7 @@ worker:
   concurrency: 3
   master_url: http://localhost:8080  # REQUIRED - master server URL
   api_key: ""                        # MUST match master server api_key if set
-  heartbeat_interval: 30s
+  heartbeat_interval: 30s             # At most 60s; the master treats silent workers as offline
   job_check_interval: 5s
   job_timeout: 2h
   max_api_requests_per_min: 60  # Rate limit for API calls to master (0 = default 60/min)
@@ -15,10 +15,10 @@ storage:
   download_timeout: 30m
   upload_timeout: 30m
   cache_path: /tmp/converter-cache
-  chunk_size: 10485760  # 10MB chunks (reserved for future chunked streaming; currently unused)
+  chunk_size: 10485760  # Upload files larger than this in parallel chunks of this size (0 = single stream, max 256 MiB)
   max_cache_size: 10737418240  # 10GB maximum cache size (0 = unlimited)
   cache_cleanup_age: 24h  # Age after which cached files are cleaned up
-  bandwidth_limit: 0  # Bandwidth limit in bytes per second (0 = unlimited)
+  bandwidth_limit: 0  # Bandwidth limit in bytes per second for all transfers together (0 = unlimited)
   enable_resume_download: true  # Enable resume support for downloads
 
 ffmpeg:

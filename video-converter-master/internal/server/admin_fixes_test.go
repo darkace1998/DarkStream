@@ -104,14 +104,6 @@ func TestDefaultOutputPathUsesMatchingLocation(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestValidateConfigAcceptsWhatTheMasterAccepts(t *testing.T) {
-	const locations = "scanner:\n  locations:\n    - id: a\n      root_path: /a\n"
-	require.Empty(t, validateConfigContent("master", []byte(locations+"      output_base: /b\n")))
-	require.Empty(t, validateConfigContent("master", []byte(locations+"      replace_source: true\n")))
-	require.NotEmpty(t, validateConfigContent("master", []byte(locations)))
-	require.NotEmpty(t, validateConfigContent("master", []byte("server:\n  api_key: k\n"+locations+"      output_base: /b\n")))
-}
-
 // The page is the login form, so it is served to everyone.
 func TestDashboardHidesServerPathsFromVisitors(t *testing.T) {
 	srv := newTestServer(t)

@@ -97,6 +97,7 @@ func runDisplayStatus(masterURL, format string) error {
 			{statusProcessing, fmt.Sprintf("%d", getIntValue(stats, statusProcessing))},
 			{statusPending, fmt.Sprintf("%d", getIntValue(stats, statusPending))},
 			{statusFailed, fmt.Sprintf("%d", getIntValue(stats, statusFailed))},
+			{statusCancelled, fmt.Sprintf("%d", getIntValue(stats, statusCancelled))},
 		}
 		_ = out.PrintCSV(headers, rows)
 	default:
@@ -117,14 +118,15 @@ func watchStatus(masterURL string, interval int, format string) {
 	defer ticker.Stop()
 
 	// Display immediately
-	displayStatus(masterURL, format)
+	_ = runDisplayStatus(masterURL, format)
 
+	// An error is already reported; the master may be back at the next refresh.
 	for range ticker.C {
 		// Clear screen (ANSI escape code)
 		_, _ = os.Stdout.WriteString("\033[2J\033[H")
 		slog.Info(fmt.Sprintf("👁️  Status (updated: %s)", time.Now().Format("15:04:05")))
 		slog.Info("")
-		displayStatus(masterURL, format)
+		_ = runDisplayStatus(masterURL, format)
 	}
 }
 
@@ -133,21 +135,23 @@ func printStatusTable(stats map[string]any) {
 	processing := getIntValue(stats, statusProcessing)
 	pending := getIntValue(stats, statusPending)
 	failed := getIntValue(stats, statusFailed)
-	total := completed + processing + pending + failed
+	cancelled := getIntValue(stats, statusCancelled)
+	total := completed + processing + pending + failed + cancelled
 
 	slog.Info("📊 Conversion Progress")
 	slog.Info(fmt.Sprintf("├─ Completed: %d", completed))
 	slog.Info(fmt.Sprintf("├─ Processing: %d", processing))
 	slog.Info(fmt.Sprintf("├─ Pending: %d", pending))
 	slog.Info(fmt.Sprintf("├─ Failed: %d", failed))
+	slog.Info(fmt.Sprintf("├─ Cancelled: %d", cancelled))
 	slog.Info(fmt.Sprintf("└─ Total: %d", total))
 
-	// Show progress bar
-	if total > 0 {
-		progressPct := float64(completed) / float64(total) * 100
+	// Cancelled jobs are not waiting to be converted.
+	if wanted := total - cancelled; wanted > 0 {
+		progressPct := float64(completed) / float64(wanted) * 100
 		slog.Info("")
 		slog.Info(fmt.Sprintf("Progress: %.1f%% complete", progressPct))
-		printProgressBar(completed, total)
+		printProgressBar(completed, wanted)
 	}
 }
 

@@ -39,6 +39,21 @@ const (
 	colSource = "Source"
 )
 
+// truncate shortens s to at most limit characters for table output, keeping
+// the start of the text, or its end if keepEnd is set (the file name of a path).
+func truncate(s string, limit int, keepEnd bool) string {
+	const ellipsis = "..."
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	keep := limit - len(ellipsis)
+	if keepEnd {
+		return ellipsis + string(runes[len(runes)-keep:])
+	}
+	return string(runes[:keep]) + ellipsis
+}
+
 var masterHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
 func newMasterRequest(method, requestURL string, body io.Reader, contentType string) (*http.Request, error) {

@@ -32,7 +32,10 @@ func (m multiHandler) Enabled(ctx context.Context, level slog.Level) bool {
 
 func (m multiHandler) Handle(ctx context.Context, r slog.Record) error {
 	for _, h := range m.handlers {
-		_ = h.Handle(ctx, r)
+		// Enabled is true if any handler wants the level, so ask each one.
+		if h.Enabled(ctx, r.Level) {
+			_ = h.Handle(ctx, r.Clone())
+		}
 	}
 	return nil
 }

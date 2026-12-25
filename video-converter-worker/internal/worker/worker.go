@@ -80,6 +80,11 @@ func New(cfg *models.WorkerConfig) (*Worker, error) {
 	if cfg.Worker.HeartbeatInterval <= 0 {
 		cfg.Worker.HeartbeatInterval = 30 * time.Second
 	}
+	if maxInterval := constants.MaxHeartbeatSeconds * time.Second; cfg.Worker.HeartbeatInterval > maxInterval {
+		slog.Warn("heartbeat_interval is too long, the master would consider this worker offline; reducing it",
+			"configured", cfg.Worker.HeartbeatInterval, "using", maxInterval)
+		cfg.Worker.HeartbeatInterval = maxInterval
+	}
 	if cfg.Worker.JobCheckInterval <= 0 {
 		cfg.Worker.JobCheckInterval = 5 * time.Second
 	}
@@ -119,7 +124,7 @@ func New(cfg *models.WorkerConfig) (*Worker, error) {
 	masterClient.SetMaxJobs(cfg.Worker.Concurrency)
 	configFetcher := client.NewConfigFetcher(cfg.Worker.MasterURL)
 	configFetcher.SetAPIKey(cfg.Worker.APIKey)
-	configFetcher.SetToken(cfg.Worker.Token)
+	configFetcher.SetToken(cfg.Worker.ID, cfg.Worker.Token)
 	validator := converter.NewValidator()
 
 	// Initialize cache manager
@@ -496,17 +501,6 @@ func (w *Worker) processJob(job *models.Job) {
 	}
 }
 
-// executeJob executes a single job
-//
-// Error Handling:
-// Returns an error in the following cases:
-//   - Download failure: If downloading the source video fails, returns a wrapped error with context "download failed".
-//   - Conversion failure: If the video conversion fails, returns a wrapped error with context "conversion failed".
-//   - Validation failure: If the output file fails validation, returns a wrapped error with context "validation failed".
-//   - Upload failure: If uploading the converted video fails, returns a wrapped error with context "upload failed".
-//
-// Errors are wrapped using fmt.Errorf and may originate from underlying subsystems (FFmpeg, filesystem).
-// Callers should inspect the error chain if they need to distinguish between error types.
 // uploadOutput uploads the converted file to the master. When chunk_size is
 // configured and the output is larger than one chunk, it uses the parallel
 // chunked-upload endpoint; masters without that endpoint (older versions)
@@ -515,7 +509,7 @@ func (w *Worker) uploadOutput(job *models.Job, outputLocalPath string) error {
 	chunkSize := int64(w.config.Storage.ChunkSize)
 	if chunkSize > 0 {
 		if info, err := os.Stat(outputLocalPath); err == nil && info.Size() > chunkSize {
-			err := w.masterClient.UploadConvertedVideoChunked(job.ID, outputLocalPath, nil)
+			err := w.masterClient.UploadConvertedVideoChunked(job.ID, outputLocalPath, job, nil)
 			switch {
 			case err == nil:
 				return nil
@@ -529,6 +523,18 @@ func (w *Worker) uploadOutput(job *models.Job, outputLocalPath string) error {
 	return w.masterClient.UploadConvertedVideoWithMetadata(job.ID, outputLocalPath, job)
 }
 
+// transferError explains a failed transfer. The master refuses transfers of jobs
+// it cancelled, requeued or already completed, which is not a failure of the job.
+func (w *Worker) transferError(jobID, stage string, progress float64, err error) error {
+	if w.reportProgress(jobID, progress, 0, stage) != nil {
+		return errJobAbandoned
+	}
+	return fmt.Errorf("%s failed: %w", stage, err)
+}
+
+// executeJob executes a single job. It returns errJobAbandoned when the master
+// no longer wants the job, and otherwise an error naming the failed step
+// (download, conversion, validation or upload).
 func (w *Worker) executeJob(job *models.Job, log *slog.Logger) error {
 	// jobCtx is cancelled when the master stops assigning this job to us, which
 	// terminates a running conversion instead of finishing work nobody wants.
@@ -542,6 +548,11 @@ func (w *Worker) executeJob(job *models.Job, log *slog.Logger) error {
 
 	// Create job cache directory
 	jobCacheDir := filepath.Join(w.config.Storage.CachePath, fmt.Sprintf("job_%s", job.ID))
+	// Keep the cache cleaner away from this job's files while it is running.
+	if w.cacheManager != nil {
+		w.cacheManager.Protect(jobCacheDir)
+		defer w.cacheManager.Unprotect(jobCacheDir)
+	}
 	err := os.MkdirAll(jobCacheDir, 0o750)
 	if err != nil {
 		return fmt.Errorf("failed to create job cache directory: %w", err)
@@ -558,12 +569,6 @@ func (w *Worker) executeJob(job *models.Job, log *slog.Logger) error {
 		defer func() { job.LogTail = readLogTail(jobLogPath) }()
 		defer func() { _ = lf.Close() }()
 		log = slog.New(newMultiSlogHandler(log.Handler(), slog.NewTextHandler(lf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	}
-
-	// Keep the cache cleaner away from this job's files while it is running.
-	if w.cacheManager != nil {
-		w.cacheManager.Protect(jobCacheDir)
-		defer w.cacheManager.Unprotect(jobCacheDir)
 	}
 
 	// Download source video from master
@@ -679,7 +684,7 @@ func (w *Worker) executeJob(job *models.Job, log *slog.Logger) error {
 	log.Info("Uploading converted video", "local_path", outputLocalPath)
 	err = w.uploadOutput(job, outputLocalPath)
 	if err != nil {
-		return fmt.Errorf("upload failed: %w", err)
+		return w.transferError(job.ID, "upload", 100, err)
 	}
 
 	// Best-effort ship of the job log tail on the success path (kept in its
@@ -711,7 +716,7 @@ func (w *Worker) shipJobLogTail(job *models.Job, log *slog.Logger) {
 func (w *Worker) downloadAndVerify(job *models.Job, sourceLocalPath string, log *slog.Logger) error {
 	log.Info("Downloading source video", "local_path", sourceLocalPath)
 	if err := w.masterClient.DownloadSourceVideo(job.ID, sourceLocalPath); err != nil {
-		return fmt.Errorf("download failed: %w", err)
+		return w.transferError(job.ID, "download", 0, err)
 	}
 
 	if job.SourceChecksum == "" {
@@ -754,13 +759,11 @@ func (w *Worker) convertWithFallback(
 	}
 
 	err := w.ffmpegConverter.ConvertVideoContext(jobCtx, job, cfg, progressCallback, log)
-	// Decide from the hwaccel that was ACTUALLY used, not the configured
+	// Decide from the hardware that was ACTUALLY used, not the configured
 	// string: with hw_accel=auto on a GPU-less machine detection yields ""
 	// and the first attempt was already software — retrying it identically
 	// would just run the whole conversion twice.
-	resolved := w.ffmpegConverter.ResolveHWAccel(cfg)
-	hwUsed := resolved != "" || cfg.UseVulkan
-	if err == nil || !hwUsed || jobCtx.Err() != nil || errors.Is(err, converter.ErrConversionTimeout) {
+	if err == nil || !w.ffmpegConverter.UsesHardware(cfg) || jobCtx.Err() != nil || errors.Is(err, converter.ErrConversionTimeout) {
 		return err
 	}
 

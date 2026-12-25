@@ -38,12 +38,18 @@ type ConfigFetcher struct {
 	fetching        bool            // Prevents concurrent fetch operations
 	ctx             context.Context // optional; aborts retry backoff on shutdown
 	apiKey          string          // optional; sent as a Bearer token when set
+	workerID        string          // worker the token belongs to
 	token           string          // optional per-worker bearer token; preferred over apiKey
 }
 
-// SetToken sets a per-worker bearer token (from the master's
-// server.worker_tokens map), preferred over the API key.
-func (cf *ConfigFetcher) SetToken(token string) {
+// SetToken sets the bearer token of this worker (from the master's
+// server.worker_tokens map), preferred over the API key. The master does not
+// accept worker tokens on /api/config, so the settings are then read from the
+// worker's own configuration.
+func (cf *ConfigFetcher) SetToken(workerID, token string) {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	cf.workerID = workerID
 	cf.token = token
 }
 
@@ -214,8 +220,11 @@ func (cf *ConfigFetcher) fetchConfigAttempt() (*models.ConversionSettings, error
 	cf.mu.RLock()
 	ctx := cf.ctx
 	apiKey := cf.apiKey
-	if cf.token != "" {
+	path, query := "/api/config", url.Values(nil)
+	useToken := cf.token != ""
+	if useToken {
 		apiKey = cf.token
+		path, query = "/api/worker/config", url.Values{paramWorkerID: {cf.workerID}}
 	}
 	cf.mu.RUnlock()
 	if ctx == nil {
@@ -225,7 +234,7 @@ func (cf *ConfigFetcher) fetchConfigAttempt() (*models.ConversionSettings, error
 	if err := utils.ValidateSecureTransport(cf.baseURL, apiKey != ""); err != nil {
 		return nil, err
 	}
-	requestURL, err := utils.BuildURL(cf.baseURL, "/api/config", nil)
+	requestURL, err := utils.BuildURL(cf.baseURL, path, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build config URL: %w", err)
 	}
@@ -254,6 +263,14 @@ func (cf *ConfigFetcher) fetchConfigAttempt() (*models.ConversionSettings, error
 			return nil, fmt.Errorf("unexpected status code: %d, failed to read body: %w", resp.StatusCode, readErr)
 		}
 		return nil, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, string(body))
+	}
+
+	if useToken {
+		var remote models.RemoteWorkerConfig
+		if err := json.NewDecoder(resp.Body).Decode(&remote); err != nil {
+			return nil, fmt.Errorf("failed to decode worker config: %w", err)
+		}
+		return &remote.Conversion, nil
 	}
 
 	// Parse the ActiveConfig format from master

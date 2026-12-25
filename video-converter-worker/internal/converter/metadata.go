@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -81,8 +82,11 @@ func (me *MetadataExtractor) GetVideoMetadata(sourcePath string) (*models.VideoM
 	}
 
 	// Run ffprobe with JSON output
-	// #nosec G204 - ffprobePath is derived from validated config, sourcePath validated above
-	cmd := exec.Command(me.ffprobePath,
+	// ffprobePath is derived from validated config, sourcePath validated above.
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	// #nosec G204 - ffprobePath comes from the worker's own configuration
+	cmd := exec.CommandContext(ctx, me.ffprobePath,
 		"-v", "quiet",
 		"-print_format", "json",
 		"-show_format",
@@ -134,14 +138,14 @@ func (me *MetadataExtractor) GetVideoMetadata(sourcePath string) (*models.VideoM
 			if firstVideoStream == nil {
 				firstVideoStream = stream
 			}
-			if stream.Disposition.Default == 1 {
+			if stream.Disposition.Default == 1 && defaultVideoStream == nil {
 				defaultVideoStream = stream
 			}
 		case "audio":
 			if firstAudioStream == nil {
 				firstAudioStream = stream
 			}
-			if stream.Disposition.Default == 1 {
+			if stream.Disposition.Default == 1 && defaultAudioStream == nil {
 				defaultAudioStream = stream
 			}
 		}

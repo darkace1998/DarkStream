@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/darkace1998/video-converter-common/models"
 )
 
 // ReportJobLog must POST the tail as JSON to /api/worker/job-log (a multi-line
@@ -102,22 +104,20 @@ func TestReportJobFailedSendsLogTail(t *testing.T) {
 // (preferred over the API key), and refetches after InvalidateCache.
 func TestConfigFetcherCachesAndPrefersWorkerToken(t *testing.T) {
 	var calls int32
-	var lastAuth string
+	var lastAuth, lastURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
-		lastAuth = r.Header.Get("Authorization")
+		lastAuth, lastURL = r.Header.Get("Authorization"), r.URL.String()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			testFormFieldVideo: map[string]string{"resolution": "1920x1080", "codec": testCodecH264, "bitrate": "5M", "preset": "fast", "hw_accel": "auto"},
-			"audio":            map[string]string{"codec": "aac", "bitrate": "128k"},
-			"output":           map[string]string{"format": "mp4"},
-		})
+		_ = json.NewEncoder(w).Encode(models.RemoteWorkerConfig{Conversion: models.ConversionSettings{
+			TargetResolution: "1920x1080", Codec: testCodecH264, HWAccel: "auto",
+		}})
 	}))
 	defer srv.Close()
 
 	cf := NewConfigFetcherWithOptions(srv.URL, time.Hour, 1, time.Millisecond)
 	cf.SetAPIKey("master-key")
-	cf.SetToken("worker-token-1")
+	cf.SetToken("worker-1", "worker-token-1")
 
 	cfg, err := cf.FetchConfig()
 	if err != nil {
@@ -128,6 +128,10 @@ func TestConfigFetcherCachesAndPrefersWorkerToken(t *testing.T) {
 	}
 	if lastAuth != "Bearer worker-token-1" {
 		t.Errorf("Authorization = %q, want the per-worker token preferred over the API key", lastAuth)
+	}
+	// The master refuses worker tokens on /api/config.
+	if lastURL != "/api/worker/config?worker_id=worker-1" {
+		t.Errorf("requested %q", lastURL)
 	}
 
 	// Second call within the refresh interval is served from cache.

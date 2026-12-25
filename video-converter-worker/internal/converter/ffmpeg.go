@@ -41,7 +41,27 @@ const (
 	codecHEVC         = "hevc" // alias accepted alongside constants.CodecH265
 	encoderAAC        = "aac"
 	muxerMP4          = "mp4"
+	encoderVP9        = "libvpx-vp9"
+	encoderAV1        = "libaom-av1"
+
+	encoderSuffixVAAPI  = "_vaapi"
+	encoderSuffixVulkan = "_vulkan"
+
+	// renderDevice is the first GPU render node on Linux.
+	renderDevice = "/dev/dri/renderD128"
+
+	// probeTimeout bounds ffprobe runs, which can hang on damaged files.
+	probeTimeout = 2 * time.Minute
 )
+
+// cpuUsedByPreset translates x264-style presets for libvpx and libaom, which
+// have no -preset option but a -cpu-used speed level (libvpx accepts up to 5).
+var cpuUsedByPreset = map[string]int{
+	"ultrafast": 8, "superfast": 7, "veryfast": 6, "faster": 5, "fast": 4,
+	"medium": 3, "slow": 2, "slower": 1, "veryslow": 0,
+}
+
+const maxCPUUsedVP9 = 5
 
 var (
 	// ffmpegTimePattern matches FFmpeg's out_time_ms field (in microseconds)
@@ -146,8 +166,13 @@ func (fc *FFmpegConverter) ConvertVideoContext(
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
+	parent := ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+
 	// Get video duration for progress calculation
-	duration, err := fc.getVideoDuration(job.SourcePath)
+	duration, err := fc.getVideoDuration(parent, job.SourcePath)
 	if err != nil {
 		log.Warn("Failed to get video duration, progress tracking may be inaccurate", "error", err)
 		duration = 0
@@ -157,10 +182,6 @@ func (fc *FFmpegConverter) ConvertVideoContext(
 	args := fc.buildFFmpegCommand(job, cfg, log)
 
 	// Create context with timeout
-	parent := ctx
-	if parent == nil {
-		parent = context.Background()
-	}
 	ctx, cancel := context.WithTimeout(parent, fc.timeout)
 	defer cancel()
 
@@ -230,7 +251,7 @@ func (fc *FFmpegConverter) ValidateOutputWithLogger(outputPath string, log *slog
 		return fmt.Errorf("output file not found: %w", err)
 	}
 
-	// Check minimum file size (1MB)
+	// Check minimum file size
 	if info.Size() < MinOutputFileSize {
 		return fmt.Errorf("output file too small: %d bytes", info.Size())
 	}
@@ -268,11 +289,10 @@ func SoftwareCodecFor(codec string) string {
 	return codec
 }
 
-// ResolveHWAccel is the exported form of resolveHWAccel for callers that need
-// to know whether a conversion will actually use hardware (e.g. to decide if a
-// software retry is meaningful).
-func (fc *FFmpegConverter) ResolveHWAccel(cfg *models.ConversionConfig) string {
-	return fc.resolveHWAccel(cfg, nil)
+// UsesHardware reports whether a conversion decodes or encodes on hardware, so
+// that a software retry after a failure is meaningful.
+func (fc *FFmpegConverter) UsesHardware(cfg *models.ConversionConfig) bool {
+	return fc.resolveHWAccel(cfg, nil) != "" || SoftwareCodecFor(cfg.Codec) != cfg.Codec
 }
 
 // resolveHWAccel picks the effective -hwaccel value for a conversion:
@@ -353,11 +373,27 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 	// suppresses the human-oriented status line, which is redrawn with bare
 	// carriage returns and would otherwise run together into one endless line.
 	args := []string{"-nostdin", "-nostats", "-progress", "pipe:2"}
-	if hwaccel := fc.resolveHWAccel(cfg, log); hwaccel != "" {
+	hwaccel := fc.resolveHWAccel(cfg, log)
+	// use_vulkan also selects the Vulkan encoder, but an explicit hw_accel
+	// ("none", "cuda", ...) takes precedence over that legacy flag.
+	useVulkan := cfg.UseVulkan && hwaccel == constants.HWAccelVulkan
+	videoCodec := fc.getVideoCodecWithLogger(cfg.Codec, useVulkan, log)
+
+	uploadFilter := ""
+	switch {
+	case strings.HasSuffix(videoCodec, encoderSuffixVAAPI):
+		args = append(args, "-init_hw_device", "vaapi=enc:"+renderDevice, "-filter_hw_device", "enc")
+		uploadFilter = hwUploadFilter
+	case strings.HasSuffix(videoCodec, encoderSuffixVulkan):
+		args = append(args, "-init_hw_device", "vulkan=enc:0", "-filter_hw_device", "enc")
+		uploadFilter = hwUploadFilter
+	}
+
+	if hwaccel != "" {
 		args = append(args, "-hwaccel", hwaccel)
 		switch hwaccel {
 		case constants.HWAccelVAAPI, constants.HWAccelQSV:
-			args = append(args, "-hwaccel_device", "/dev/dri/renderD128")
+			args = append(args, "-hwaccel_device", renderDevice)
 		case constants.HWAccelVulkan:
 			args = append(args, "-hwaccel_device", "0") // Device index
 		case constants.HWAccelCUDA:
@@ -367,27 +403,28 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 
 	args = append(args, "-i", job.SourcePath)
 
-	// Video filtering and encoding
-	args = append(args,
-		"-vf", fmt.Sprintf("scale=%s", cfg.TargetResolution),
-	)
+	// Settings left empty keep FFmpeg's default; FFmpeg rejects empty values.
+	var filters []string
+	if cfg.TargetResolution != "" {
+		filters = append(filters, "scale="+cfg.TargetResolution)
+	}
+	if uploadFilter != "" {
+		filters = append(filters, uploadFilter)
+	}
+	if len(filters) > 0 {
+		args = append(args, "-vf", strings.Join(filters, ","))
+	}
 
-	// Video codec selection with Vulkan support
-	videoCodec := fc.getVideoCodecWithLogger(cfg.Codec, cfg.UseVulkan, log)
 	args = append(args, "-c:v", videoCodec)
+	args = append(args, presetArgs(videoCodec, cfg.Preset)...)
+	if cfg.Bitrate != "" {
+		args = append(args, "-b:v", cfg.Bitrate)
+	}
 
-	// Add preset and bitrate for video
-	args = append(args,
-		"-preset", cfg.Preset,
-		"-b:v", cfg.Bitrate,
-	)
-
-	// Audio codec selection
-	audioCodec := fc.getAudioCodecWithLogger(cfg.AudioCodec, log)
-	args = append(args,
-		"-c:a", audioCodec,
-		"-b:a", cfg.AudioBitrate,
-	)
+	args = append(args, "-c:a", fc.getAudioCodecWithLogger(cfg.AudioCodec, log))
+	if cfg.AudioBitrate != "" {
+		args = append(args, "-b:a", cfg.AudioBitrate)
+	}
 
 	// Add output format if specified
 	if cfg.OutputFormat != "" {
@@ -398,6 +435,31 @@ func (fc *FFmpegConverter) buildFFmpegCommand(
 	args = append(args, "-y", job.OutputPath)
 
 	return args
+}
+
+// hwUploadFilter moves frames into GPU memory, the only input VAAPI and Vulkan
+// encoders accept. NVENC and QSV take frames from system memory.
+const hwUploadFilter = "format=nv12,hwupload"
+
+// presetArgs returns the options that apply a speed preset to an encoder.
+func presetArgs(encoder, preset string) []string {
+	switch {
+	case encoder == encoderVP9 || encoder == encoderAV1:
+		args := []string{"-row-mt", "1"}
+		if speed, ok := cpuUsedByPreset[preset]; ok {
+			if encoder == encoderVP9 {
+				speed = min(speed, maxCPUUsedVP9)
+			}
+			args = append(args, "-cpu-used", strconv.Itoa(speed))
+		}
+		return args
+	case preset == "",
+		strings.HasSuffix(encoder, encoderSuffixVAAPI),
+		strings.HasSuffix(encoder, encoderSuffixVulkan):
+		return nil
+	default:
+		return []string{"-preset", preset}
+	}
 }
 
 // getVideoCodec returns the appropriate video codec based on configuration
@@ -426,6 +488,9 @@ func (fc *FFmpegConverter) getVideoCodecWithLogger(codec string, useVulkan bool,
 			return encoderH264Vulkan
 		case constants.CodecH265, codecHEVC:
 			return "hevc_vulkan"
+		case constants.CodecVP9, constants.CodecAV1:
+			// No Vulkan encoder for these: encode in software below rather than
+			// silently producing another codec.
 		default:
 			// Fallback to h264_vulkan for unknown codecs
 			log.Warn("Unknown codec for Vulkan encoding, falling back to h264_vulkan", "codec", codec)
@@ -440,9 +505,9 @@ func (fc *FFmpegConverter) getVideoCodecWithLogger(codec string, useVulkan bool,
 	case constants.CodecH265, codecHEVC:
 		return "libx265"
 	case constants.CodecVP9:
-		return "libvpx-vp9"
+		return encoderVP9
 	case constants.CodecAV1:
-		return "libaom-av1"
+		return encoderAV1
 	default:
 		// Fallback to libx264
 		log.Warn("Unknown codec, falling back to libx264", "codec", codec)
@@ -503,7 +568,7 @@ func (fc *FFmpegConverter) getOutputFormatWithLogger(format string, log *slog.Lo
 }
 
 // getVideoDuration extracts the duration of a video file using ffprobe
-func (fc *FFmpegConverter) getVideoDuration(sourcePath string) (float64, error) {
+func (fc *FFmpegConverter) getVideoDuration(ctx context.Context, sourcePath string) (float64, error) {
 	// Determine ffprobe path from ffmpeg path by rewriting only the final path
 	// component, so a parent directory containing "ffmpeg" is not corrupted
 	// (e.g. /opt/ffmpeg/bin/ffmpeg -> /opt/ffmpeg/bin/ffprobe).
@@ -511,8 +576,10 @@ func (fc *FFmpegConverter) getVideoDuration(sourcePath string) (float64, error) 
 	base := strings.Replace(filepath.Base(fc.ffmpegPath), "ffmpeg", "ffprobe", 1)
 	ffprobePath := filepath.Join(dir, base)
 
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
 	// #nosec G204 - ffprobePath is derived from validated fc.ffmpegPath
-	cmd := exec.Command(ffprobePath,
+	cmd := exec.CommandContext(ctx, ffprobePath,
 		"-v", "error",
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
@@ -593,11 +660,12 @@ func (fc *FFmpegConverter) trackProgress(
 		}
 		// Report even before the first frame is out (progress 0): slow encoders
 		// can take a while to get there, and the callback is also how the worker
-		// notices that the job was cancelled.
-		if callback != nil && totalDuration > 0 {
-			progress := (currentTime / totalDuration) * 100.0
-			if progress > 100 {
-				progress = 100
+		// notices that the job was cancelled. That is also why it must run when
+		// the duration, and with it the progress, is unknown.
+		if callback != nil {
+			progress := 0.0
+			if totalDuration > 0 {
+				progress = min((currentTime/totalDuration)*100.0, 100)
 			}
 			callback(progress, fps)
 

@@ -64,7 +64,7 @@ func runJob(args []string) error {
 
 	if resp.StatusCode == http.StatusNotFound {
 		fmt.Printf("Job %s not found\n", *jobID)
-		return nil
+		return errCommandFailed
 	} else if resp.StatusCode != http.StatusOK {
 		slog.Error("Master server returned error", "status", resp.StatusCode, "body", string(body))
 		return errCommandFailed
@@ -76,7 +76,7 @@ func runJob(args []string) error {
 		return err
 	}
 
-	if *format == string(formatter.FormatJSON) {
+	if formatter.ParseFormat(*format) == formatter.FormatJSON {
 		out, err := json.MarshalIndent(job, "", "  ")
 		if err != nil {
 			slog.Error("Failed to encode job as JSON", "error", err)

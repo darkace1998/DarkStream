@@ -114,12 +114,12 @@ func getSystemCPUUsage() float64 {
 	prev := prevCPU
 	prevCPU = current
 
-	totalDelta := current.total - prev.total
-	idleDelta := current.idle - prev.idle
-
-	if totalDelta == 0 {
+	// The kernel may let these counters go backwards slightly.
+	if current.total <= prev.total || current.idle < prev.idle {
 		return 0.0
 	}
+	totalDelta := current.total - prev.total
+	idleDelta := min(current.idle-prev.idle, totalDelta)
 
 	return float64(totalDelta-idleDelta) / float64(totalDelta) * 100.0
 }

@@ -89,7 +89,7 @@ func runSubmit(args []string) error {
 		return err
 	}
 
-	if *format == string(formatter.FormatJSON) {
+	if formatter.ParseFormat(*format) == formatter.FormatJSON {
 		out, err := json.MarshalIndent(job, "", "  ")
 		if err != nil {
 			slog.Error("Failed to encode job as JSON", "error", err)
