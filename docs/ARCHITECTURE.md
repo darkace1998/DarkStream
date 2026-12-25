@@ -48,7 +48,7 @@ graph TD
     W1 <-->|3. Download source (HTTP)| M
     W1 <-->|4. Report progress| M
     W1 <-->|5. Upload result (HTTP)| M
-    W1 -->|6. Job complete/failed| M
+    W1 -->|6. Report failure| M
 
     W2 <-->|API Polling| M
 
@@ -65,13 +65,12 @@ graph TD
 4. **Assignment**: If a `pending` job exists, the master updates its status to `processing` and assigns it to the requesting worker.
 5. **Execution**:
    - The worker downloads the source video directly from the master via HTTP.
-   - The worker identifies the best available Vulkan-compatible GPU for processing.
+   - The worker picks the configured or best available hardware acceleration (`hw_accel`).
    - FFmpeg is invoked by the worker to convert the video using parameters fetched from the master.
    - During conversion, the worker periodically sends progress updates to the master via `/api/worker/job-progress`.
 6. **Completion**:
    - Upon successful conversion, the worker uploads the output file to the master via HTTP.
-   - The worker sends a `/api/worker/job-complete` request to the master.
-   - The master marks the job as `completed` in the database.
+   - The master checks that the job still belongs to this worker, moves the file into place and marks the job as `completed`. No separate request is needed.
 7. **Failure Recovery**:
    - If a conversion fails, the worker sends a `/api/worker/job-failed` request.
    - The master tracks the failure count. If it exceeds the maximum retries, the job is marked `failed`. Otherwise, it returns to `pending`.

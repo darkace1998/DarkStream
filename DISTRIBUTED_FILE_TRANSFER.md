@@ -70,7 +70,7 @@ storage:
   download_timeout: 30m              # Timeout for downloading source videos
   upload_timeout: 30m                # Timeout for uploading converted videos
   cache_path: /path/to/local/cache   # Local cache for video processing
-  chunk_size: 10485760               # Reserved for future chunked streaming
+  chunk_size: 10485760               # Larger files are uploaded in parallel chunks of this size
   bandwidth_limit: 0                 # Bytes per second (0 = unlimited)
   enable_resume_download: true       # Enable resume support for downloads
 ```

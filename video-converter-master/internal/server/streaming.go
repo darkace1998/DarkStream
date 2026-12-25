@@ -23,6 +23,8 @@ func (s *Server) StreamStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	extendTransferDeadline(w)
+
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -97,6 +99,7 @@ func (s *Server) writeStatsStreamEvent(w http.ResponseWriter, flusher http.Flush
 			statusProcessing: 0,
 			statusCompleted:  0,
 			statusFailed:     0,
+			statusCancelled:  0,
 			fieldWorkers:     onlineWorkers,
 			"queue_paused":   s.queuePaused.Load(),
 		}
@@ -111,6 +114,9 @@ func (s *Server) writeStatsStreamEvent(w http.ResponseWriter, flusher http.Flush
 		}
 		if v, ok := jobStats[statusFailed].(int); ok {
 			stats[statusFailed] = v
+		}
+		if v, ok := jobStats[statusCancelled].(int); ok {
+			stats[statusCancelled] = v
 		}
 
 		pendingJobs, _ := s.db.GetJobsByStatus(statusPending, 20)
@@ -329,7 +335,7 @@ func (s *Server) DownloadVideo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Job not found", http.StatusNotFound)
 		return
 	}
-	if !s.checkWorkerBinding(w, r, job.WorkerID) {
+	if !s.checkAssignedWorker(w, r, job) {
 		return
 	}
 
@@ -381,6 +387,7 @@ func (s *Server) DownloadVideo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fileSize := fileInfo.Size()
+	extendTransferDeadline(w)
 
 	// Handle Range header for resume support
 	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {

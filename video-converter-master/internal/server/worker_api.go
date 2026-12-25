@@ -2,12 +2,15 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
+	"github.com/darkace1998/video-converter-master/internal/db"
 )
 
 // workerCapacity returns how many concurrent jobs the requesting worker can
@@ -52,7 +55,7 @@ func (s *Server) GetNextJob(w http.ResponseWriter, r *http.Request) {
 	_ = gpuAvailable // Reserved for future GPU-specific job routing
 
 	// Check worker's current load before assigning more jobs
-	workers, err := s.db.GetActiveWorkers(120) // 2 minute threshold
+	workers, err := s.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 	if err != nil {
 		slog.Error("Failed to get active workers for load balancing", "error", err)
 		// Continue anyway, don't block job assignment
@@ -60,7 +63,7 @@ func (s *Server) GetNextJob(w http.ResponseWriter, r *http.Request) {
 		// Find the requesting worker's current load
 		for _, worker := range workers {
 			if worker.WorkerID == workerID {
-				if worker.Status == "paused" {
+				if worker.Status == constants.WorkerStatusPaused {
 					slog.Info("Worker is paused, not assigning new jobs", fieldWorkerID, workerID)
 					w.WriteHeader(http.StatusNoContent)
 					return
@@ -143,7 +146,7 @@ func (s *Server) GetNextJobs(w http.ResponseWriter, r *http.Request) {
 
 	// Check worker's current load before assigning more jobs
 	var availableSlots int
-	workers, err := s.db.GetActiveWorkers(120) // 2 minute threshold
+	workers, err := s.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 	if err != nil {
 		slog.Error("Failed to get active workers for load balancing", "error", err)
 		availableSlots = limit // Continue anyway with requested limit
@@ -152,7 +155,7 @@ func (s *Server) GetNextJobs(w http.ResponseWriter, r *http.Request) {
 		availableSlots = limit
 		for _, worker := range workers {
 			if worker.WorkerID == workerID {
-				if worker.Status == "paused" {
+				if worker.Status == constants.WorkerStatusPaused {
 					slog.Info("Worker is paused, not assigning new jobs", fieldWorkerID, workerID)
 					// Use the same {jobs, count} envelope as every other branch;
 					// workers decode this response into that shape.
@@ -359,7 +362,7 @@ func (s *Server) JobFailed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.db.SetJobLogTail(job.ID, req.LogTail)
-	s.cleanupChunkUpload(job.ID)
+	s.CleanupChunkUpload(job.ID)
 
 	// Record metrics - classify error type
 	errorType := actorUnknown
@@ -433,7 +436,7 @@ func (s *Server) WorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// Update worker counts
 	workers, err := s.db.GetWorkers()
 	if err == nil {
-		activeWorkers, _ := s.db.GetActiveWorkers(120)
+		activeWorkers, _ := s.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 		s.metrics.SetWorkerCounts(len(workers), len(activeWorkers))
 	}
 
@@ -481,7 +484,7 @@ func (s *Server) ListWorkers(w http.ResponseWriter, r *http.Request) {
 	var err error
 
 	if activeOnly {
-		workers, err = s.db.GetActiveWorkers(120) // 2 minute threshold
+		workers, err = s.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 	} else {
 		workers, err = s.db.GetWorkers()
 	}
@@ -798,29 +801,8 @@ func (s *Server) saveWorkerSettings(w http.ResponseWriter, r *http.Request, work
 	// Ensure the worker ID matches
 	settings.WorkerID = workerID
 
-	// Validate settings
-	if settings.Concurrency < 1 {
-		http.Error(w, "Concurrency must be at least 1", http.StatusBadRequest)
-		return
-	}
-	if settings.HeartbeatInterval < 1 {
-		http.Error(w, "Heartbeat interval must be at least 1 second", http.StatusBadRequest)
-		return
-	}
-	if settings.JobCheckInterval < 1 {
-		http.Error(w, "Job check interval must be at least 1 second", http.StatusBadRequest)
-		return
-	}
-	if settings.JobTimeout < 60 {
-		http.Error(w, "Job timeout must be at least 60 seconds", http.StatusBadRequest)
-		return
-	}
-	if settings.DownloadTimeout < 60 {
-		http.Error(w, "Download timeout must be at least 60 seconds", http.StatusBadRequest)
-		return
-	}
-	if settings.UploadTimeout < 60 {
-		http.Error(w, "Upload timeout must be at least 60 seconds", http.StatusBadRequest)
+	if problem := validateWorkerSettings(&settings); problem != "" {
+		http.Error(w, problem, http.StatusBadRequest)
 		return
 	}
 
@@ -840,6 +822,43 @@ func (s *Server) saveWorkerSettings(w http.ResponseWriter, r *http.Request, work
 	}
 }
 
+// validateWorkerSettings returns what is wrong with settings, or "".
+func validateWorkerSettings(settings *models.WorkerSettings) string {
+	const minTimeout = 60 // seconds
+	atLeast := func(name string, value, minimum int) string {
+		if value >= minimum {
+			return ""
+		}
+		return fmt.Sprintf("%s must be at least %d", name, minimum)
+	}
+	problems := []string{
+		atLeast("Concurrency", settings.Concurrency, 1),
+		atLeast("Heartbeat interval (seconds)", settings.HeartbeatInterval, 1),
+		atLeast("Job check interval (seconds)", settings.JobCheckInterval, 1),
+		atLeast("Job timeout (seconds)", settings.JobTimeout, minTimeout),
+		atLeast("Download timeout (seconds)", settings.DownloadTimeout, minTimeout),
+		atLeast("Upload timeout (seconds)", settings.UploadTimeout, minTimeout),
+		atLeast("API requests per minute", settings.MaxAPIRequestsPerMin, 0),
+		atLeast("Cache cleanup age (seconds)", settings.CacheCleanupAge, 0),
+		atLeast("Bandwidth limit (bytes/s)", int(min(settings.BandwidthLimit, 0)), 0),
+		atLeast("Cache size (bytes)", int(min(settings.MaxCacheSize, 0)), 0),
+	}
+	if settings.FFmpegTimeout != 0 { // 0 = worker default
+		problems = append(problems, atLeast("FFmpeg timeout (seconds)", settings.FFmpegTimeout, minTimeout))
+	}
+	// The master declares a worker offline, and hands its jobs to others, when
+	// it has not heard from it for a while.
+	if settings.HeartbeatInterval > constants.MaxHeartbeatSeconds {
+		problems = append(problems, fmt.Sprintf("Heartbeat interval must be at most %d seconds", constants.MaxHeartbeatSeconds))
+	}
+	for _, problem := range problems {
+		if problem != "" {
+			return problem
+		}
+	}
+	return ""
+}
+
 // deleteWorkerSettings removes custom settings for a worker (revert to defaults)
 func (s *Server) deleteWorkerSettings(w http.ResponseWriter, workerID string) {
 	err := s.db.DeleteWorkerConfig(workerID)
@@ -855,11 +874,11 @@ func (s *Server) deleteWorkerSettings(w http.ResponseWriter, workerID string) {
 
 // PauseWorker handles pausing a specific worker
 func (s *Server) PauseWorker(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "worker.pause")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "worker.pause")
 
 	workerID := r.URL.Query().Get(fieldWorkerID)
 	if !s.checkWorkerBinding(w, r, workerID) {
@@ -871,6 +890,10 @@ func (s *Server) PauseWorker(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := s.db.SetWorkerStatus(workerID, constants.WorkerStatusPaused)
+	if errors.Is(err, db.ErrWorkerNotFound) {
+		http.Error(w, "Worker not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		slog.Error("Failed to pause worker", fieldWorkerID, workerID, "error", err)
 		http.Error(w, "Failed to pause worker", http.StatusInternalServerError)
@@ -883,11 +906,11 @@ func (s *Server) PauseWorker(w http.ResponseWriter, r *http.Request) {
 
 // ResumeWorker handles resuming a specific worker
 func (s *Server) ResumeWorker(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "worker.resume")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "worker.resume")
 
 	workerID := r.URL.Query().Get(fieldWorkerID)
 	if !s.checkWorkerBinding(w, r, workerID) {
@@ -898,7 +921,11 @@ func (s *Server) ResumeWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.db.SetWorkerStatus(workerID, constants.WorkerStatusOnline)
+	err := s.db.ResumeWorker(workerID)
+	if errors.Is(err, db.ErrWorkerNotFound) {
+		http.Error(w, "Worker not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		slog.Error("Failed to resume worker", fieldWorkerID, workerID, "error", err)
 		http.Error(w, "Failed to resume worker", http.StatusInternalServerError)
@@ -911,11 +938,11 @@ func (s *Server) ResumeWorker(w http.ResponseWriter, r *http.Request) {
 
 // HandleWorkerAdmin handles other admin operations for a worker (e.g. DELETE)
 func (s *Server) HandleWorkerAdmin(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "worker.admin")
 	if r.Method != http.MethodDelete {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "worker.admin")
 
 	workerID := r.URL.Query().Get(fieldWorkerID)
 	if !s.checkWorkerBinding(w, r, workerID) {

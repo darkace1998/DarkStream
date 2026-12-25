@@ -45,7 +45,9 @@ func TestJob(t *testing.T) {
 	Job([]string{flagMasterURL, ts.URL, flagJobID, testJobID, flagFormat, formatJSON})
 
 	// Test not found
-	Job([]string{flagMasterURL, ts.URL, flagJobID, "not-found"})
+	if err := runJob([]string{flagMasterURL, ts.URL, flagJobID, "not-found"}); err == nil {
+		t.Error("expected an error for an unknown job, scripts rely on the exit code")
+	}
 
 	// Restore stdout
 	_ = w.Close()

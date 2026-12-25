@@ -1,8 +1,7 @@
-# Workers run as a DaemonSet so every node with media can convert locally.
-# The worker renders its config from a template, substituting the API key
-# from the Secret at startup (the config loader has KnownFields(true), so the
-# key cannot be injected any other way). If you run the master without an API
-# key you can instead use remote config mode: args: ["-url", "http://darkstream-master:8080"]
+# Workers run as a DaemonSet so every node converts videos. They
+# exchange files with the master over HTTP and need no media mount.
+# The worker renders its config from a template that receives the node name as
+# worker id; the API key comes from the Secret via DARKSTREAM_API_KEY.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -24,48 +23,40 @@ spec:
     spec:
       containers:
         - name: worker
-          image: darkstream:latest # docker build -t darkstream:latest --target worker .
+          image: darkstream-worker:latest # docker build -t darkstream-worker:latest --target worker .
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:
             - >-
-              sed "s|__MASTER_API_KEY__|${DARKSTREAM_MASTER_API_KEY}|g;
-                  s|__WORKER_TOKEN__|${DARKSTREAM_WORKER_TOKEN}|g;
-                  s|__WORKER_ID__|${HOSTNAME}|g"
+              sed "s|__WORKER_ID__|${NODE_NAME}|g"
               /etc/darkstream/worker-config.yaml.tpl > /tmp/worker-config.yaml
               && exec /app/video-converter-worker -config /tmp/worker-config.yaml
           env:
-            - name: HOSTNAME
+            - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            - name: DARKSTREAM_MASTER_API_KEY
+            - name: DARKSTREAM_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: darkstream-secrets
                   key: master-api-key
-            - name: DARKSTREAM_WORKER_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: darkstream-secrets
-                  key: worker-token-1
+            # Trust the master's self-signed certificate. Remove this with a
+            # certificate from a public CA.
+            - name: SSL_CERT_FILE
+              value: /etc/darkstream/tls/tls.crt
           volumeMounts:
             - name: config
               mountPath: /etc/darkstream/worker-config.yaml.tpl
               subPath: worker-config.yaml.tpl
               readOnly: true
-            - name: media
-              mountPath: /media
+            - name: tls
+              mountPath: /etc/darkstream/tls
+              readOnly: true
             - name: cache
               mountPath: /cache
-          # Workers need ffmpeg + GPU access; keep probes light.
-          livenessProbe:
-            exec:
-              # Anchor the pattern so the probe's own sh -c wrapper does not
-              # match itself; the exec'd worker's cmdline starts with the binary.
-              command: ["/bin/sh", "-c", "pgrep -f '^/app/video-converter-worker' >/dev/null"]
-            initialDelaySeconds: 30
-            periodSeconds: 30
+          # No liveness probe: the worker is the container's main process, so
+          # Kubernetes restarts the container when it exits.
           resources:
             requests:
               cpu: 500m
@@ -80,10 +71,12 @@ spec:
         - name: config
           configMap:
             name: darkstream-worker-config
-        - name: media
-          hostPath:
-            path: /srv/media
-            type: Directory
+        - name: tls
+          secret:
+            secretName: darkstream-tls
+            items: # the workers must not see the private key
+              - key: tls.crt
+                path: tls.crt
         - name: cache
           emptyDir:
             sizeLimit: 20Gi

@@ -25,7 +25,7 @@ func TestBuildFFmpegCommandHwaccelOrder(t *testing.T) {
 		UseVulkan:        true,
 		TargetResolution: "1920:1080",
 		Codec:            constants.CodecH264,
-		Preset:           "fast",
+		Preset:           testPreset,
 		Bitrate:          "5M",
 		AudioCodec:       constants.AudioCodecAAC,
 		AudioBitrate:     "128k",

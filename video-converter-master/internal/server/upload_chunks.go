@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
 	"github.com/darkace1998/video-converter-common/utils"
 )
@@ -40,19 +41,29 @@ var errChunkOverlap = errors.New("chunk overlaps an existing range")
 // chunkUploadState tracks one in-progress chunked upload.
 type chunkUploadState struct {
 	mu           sync.Mutex
-	jobID        string
+	job          *models.Job // the processing attempt this upload belongs to
+	closed       bool        // removed; its .part file may belong to a newer upload
 	partPath     string
 	total        int64
 	received     int64
 	offsets      map[int64]int64 // offset -> length
-	createdAt    time.Time
 	lastActivity time.Time
+
+	finishOnce sync.Once
+	finishErr  *uploadError
 }
 
-// UploadChunk handles POST /api/worker/upload-chunk?job_id=&worker_id=&offset=&total_size=
+// errChunkUploadClosed is returned when the upload was dropped (job cancelled,
+// requeued or reassigned) while a chunk was on its way.
+var errChunkUploadClosed = errors.New("upload is no longer active")
+
+// UploadChunk handles
+// POST /api/worker/upload-chunk?job_id=&worker_id=&offset=&total_size=&output_ext=
 // with a raw chunk body. Chunks are written at their offset into a .part file;
 // when the received byte count reaches total_size the file is renamed into
 // place and the job is completed exactly like a single-stream upload.
+// output_ext is the container extension of the file, and the optional
+// X-Darkstream-Job-Metadata header carries the source metadata as JSON.
 func (s *Server) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -73,20 +84,22 @@ func (s *Server) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The token must belong to the worker the job was assigned to, otherwise
+	// The request must come from the worker the job was assigned to, otherwise
 	// any valid worker token could complete another worker's job.
-	if !s.checkWorkerBinding(w, r, job.WorkerID) {
+	if !s.checkAssignedWorker(w, r, job) {
 		return
 	}
 
+	extendTransferDeadline(w)
 	chunk, ok := readChunkBody(w, r, offset, totalSize)
 	if !ok {
 		return
 	}
+	s.metrics.RecordBytesUploaded(int64(len(chunk)))
 
 	st, err := s.getChunkState(job, validatedPath, totalSize)
 	if err != nil {
-		if errors.Is(err, errChunkTotalMismatch) {
+		if errors.Is(err, errChunkTotalMismatch) || errors.Is(err, errChunkUploadClosed) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
@@ -97,12 +110,15 @@ func (s *Server) UploadChunk(w http.ResponseWriter, r *http.Request) {
 
 	complete, err := st.writeChunk(offset, chunk)
 	if err != nil {
-		if errors.Is(err, errChunkOverlap) {
+		switch {
+		case errors.Is(err, errChunkOverlap):
 			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		case errors.Is(err, errChunkUploadClosed):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			slog.Error("Failed to write chunk", fieldJobID, jobID, "offset", offset, "error", err)
+			http.Error(w, "Failed to write chunk", http.StatusInternalServerError)
 		}
-		slog.Error("Failed to write chunk", fieldJobID, jobID, "offset", offset, "error", err)
-		http.Error(w, "Failed to write chunk", http.StatusInternalServerError)
 		return
 	}
 
@@ -117,37 +133,17 @@ func (s *Server) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// All chunks received: finalize the upload like a single-stream upload.
-	if err := st.finalize(); err != nil {
-		slog.Error("Failed to finalize chunked upload", fieldJobID, jobID, "error", err)
-		http.Error(w, "Failed to finalize upload", http.StatusInternalServerError)
+	// All chunks received: finalize the upload like a single-stream upload. A
+	// concurrent retransmission of the last chunk waits for the same result.
+	st.finishOnce.Do(func() {
+		st.finishErr = s.finishChunkUpload(r, st)
+		s.dropChunkState(st)
+	})
+	if st.finishErr != nil {
+		slog.Error("Failed to finalize chunked upload", fieldJobID, jobID, "error", st.finishErr)
+		http.Error(w, st.finishErr.Error(), st.finishErr.status)
 		return
 	}
-	s.removeChunkState(jobID)
-
-	outputChecksum, err := utils.CalculateFileSHA256(validatedPath)
-	if err != nil {
-		slog.Error("Failed to calculate output checksum", "path", validatedPath, "error", err)
-		outputChecksum = ""
-	}
-
-	updated, err := s.db.MarkJobCompleted(job.ID, job.WorkerID, totalSize, outputChecksum, job.StartedAt)
-	if err != nil {
-		slog.Error("Failed to update job", fieldJobID, jobID, "error", err)
-		http.Error(w, "Failed to update job status", http.StatusInternalServerError)
-		return
-	}
-	if !updated {
-		http.Error(w, "Job state changed while uploading", http.StatusConflict)
-		return
-	}
-
-	s.finalizeUploadedJob(job, validatedPath, outputChecksum, nil)
-	s.recordJobCompletion(job)
-	// One audit row per completed upload (not per chunk), same action as the
-	// single-stream upload path.
-	s.auditRequest(r, "worker.upload-video")
-	slog.Info("Chunked upload completed", fieldJobID, jobID, "size", totalSize, "checksum", outputChecksum, "output", validatedPath)
 
 	w.Header().Set("Content-Type", contentTypeJSON)
 	if err := json.NewEncoder(w).Encode(map[string]any{
@@ -160,6 +156,50 @@ func (s *Server) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// finishChunkUpload publishes a chunked upload once every byte has arrived.
+func (s *Server) finishChunkUpload(r *http.Request, st *chunkUploadState) *uploadError {
+	upload := &receivedUpload{
+		tempPath: st.partPath,
+		name:     r.URL.Query().Get("output_ext"),
+		size:     st.total,
+	}
+	if metadata := r.Header.Get(constants.HeaderJobMetadata); len(metadata) <= maxUploadMetadataSize {
+		upload.metadata = []byte(metadata)
+	}
+
+	// Chunks arrive in any order, so the checksums need the assembled file.
+	hashes, err := newUploadHashes()
+	if err == nil {
+		err = copyFileTo(hashes, st.partPath)
+	}
+	if err != nil {
+		slog.Error("Failed to calculate output checksum", "path", st.partPath, "error", err)
+		return newUploadError(http.StatusInternalServerError, "Failed to finalize upload")
+	}
+	upload.sha256, upload.sha1 = hashes.sums()
+
+	if uploadErr := s.publishUpload(st.job, upload); uploadErr != nil {
+		return uploadErr
+	}
+	// One audit row per completed upload (not per chunk), same action as the
+	// single-stream upload path.
+	s.auditRequest(r, "worker.upload-video")
+	return nil
+}
+
+// copyFileTo writes the contents of the file at path to w.
+func copyFileTo(w io.Writer, path string) error {
+	f, err := os.Open(path) // #nosec G304 G703 -- the .part file next to the validated output path
+	if err != nil {
+		return fmt.Errorf("failed to open file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := io.CopyBuffer(w, f, make([]byte, 1<<20)); err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	return nil
+}
+
 // getChunkState returns the upload state for a job, creating the .part file
 // on first use.
 func (s *Server) getChunkState(job *models.Job, outputPath string, totalSize int64) (*chunkUploadState, error) {
@@ -167,10 +207,21 @@ func (s *Server) getChunkState(job *models.Job, outputPath string, totalSize int
 	defer s.chunkMu.Unlock()
 
 	if st, ok := s.chunkUploads[job.ID]; ok {
-		if st.total != totalSize {
-			return nil, errChunkTotalMismatch
+		if sameAttempt(st.job, job) {
+			if st.total != totalSize {
+				return nil, errChunkTotalMismatch
+			}
+			return st, nil
 		}
-		return st, nil
+		// Left over from an earlier attempt (e.g. by an offline worker): its
+		// bytes come from another conversion and must not be mixed in.
+		s.closeChunkStateLocked(st)
+	}
+
+	// A late retransmission may arrive after the upload was finished or dropped;
+	// it must not start a new, never-completed upload.
+	if current, err := s.db.GetJobByID(job.ID); err != nil || !sameAttempt(job, current) {
+		return nil, errChunkUploadClosed
 	}
 
 	// #nosec G703 -- outputPath was validated against the allowed directories in resolveChunkTarget
@@ -182,50 +233,55 @@ func (s *Server) getChunkState(job *models.Job, outputPath string, totalSize int
 	if err != nil {
 		return nil, fmt.Errorf("failed to create part file: %w", err)
 	}
-	if err := f.Truncate(totalSize); err != nil { // preallocate
-		_ = f.Close()
+	truncateErr := f.Truncate(totalSize) // preallocate
+	closeErr := f.Close()
+	if err := errors.Join(truncateErr, closeErr); err != nil {
+		removeUploadTemp(partPath)
 		return nil, fmt.Errorf("failed to preallocate part file: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close part file: %w", err)
-	}
 
-	now := time.Now()
 	st := &chunkUploadState{
-		jobID:        job.ID,
+		job:          job,
 		partPath:     partPath,
 		total:        totalSize,
 		offsets:      map[int64]int64{},
-		createdAt:    now,
-		lastActivity: now,
+		lastActivity: time.Now(),
 	}
 	s.chunkUploads[job.ID] = st
 	return st, nil
 }
 
-func (s *Server) removeChunkState(jobID string) {
-	s.chunkMu.Lock()
-	st, ok := s.chunkUploads[jobID]
-	if ok {
-		delete(s.chunkUploads, jobID)
-	}
-	s.chunkMu.Unlock()
-	// Best-effort removal of the .part file left behind on failure/cancel.
-	if ok && st.partPath != "" {
-		if err := os.Remove(st.partPath); err != nil && !os.IsNotExist(err) {
-			slog.Warn("Failed to remove stale .part file", fieldJobID, jobID, "path", st.partPath, "error", err)
-		}
-	}
-}
-
-// cleanupChunkUpload drops any in-progress chunked upload for a job (called
-// when the job is cancelled, requeued, or fails) so a later retry does not
-// collide with stale state or a stale .part file.
-func (s *Server) cleanupChunkUpload(jobID string) {
-	if jobID == "" {
+// closeChunkStateLocked drops an upload together with its .part file. The
+// caller must hold chunkMu, so that the file is gone before a new upload for
+// the same output can create it again.
+func (s *Server) closeChunkStateLocked(st *chunkUploadState) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
 		return
 	}
-	s.removeChunkState(jobID)
+	st.closed = true
+	if s.chunkUploads[st.job.ID] == st {
+		delete(s.chunkUploads, st.job.ID)
+	}
+	removeUploadTemp(st.partPath)
+}
+
+// dropChunkState removes one particular upload.
+func (s *Server) dropChunkState(st *chunkUploadState) {
+	s.chunkMu.Lock()
+	defer s.chunkMu.Unlock()
+	s.closeChunkStateLocked(st)
+}
+
+// CleanupChunkUpload drops any in-progress chunked upload for a job (called
+// when the job is cancelled, requeued, or fails) so its disk space is freed.
+func (s *Server) CleanupChunkUpload(jobID string) {
+	s.chunkMu.Lock()
+	defer s.chunkMu.Unlock()
+	if st, ok := s.chunkUploads[jobID]; ok {
+		s.closeChunkStateLocked(st)
+	}
 }
 
 // chunkUploadJanitor periodically removes chunked uploads that have been idle
@@ -245,23 +301,14 @@ func (s *Server) chunkUploadJanitor() {
 
 func (s *Server) sweepIdleChunkUploads(now time.Time) {
 	s.chunkMu.Lock()
-	var stale []*chunkUploadState
-	for id, st := range s.chunkUploads {
+	defer s.chunkMu.Unlock()
+	for _, st := range s.chunkUploads {
 		st.mu.Lock()
 		idle := now.Sub(st.lastActivity) > chunkUploadIdleTTL
 		st.mu.Unlock()
 		if idle {
-			stale = append(stale, st)
-			delete(s.chunkUploads, id)
-		}
-	}
-	s.chunkMu.Unlock()
-	for _, st := range stale {
-		slog.Warn("Removing idle chunked upload", fieldJobID, st.jobID, "path", st.partPath)
-		if st.partPath != "" {
-			if err := os.Remove(st.partPath); err != nil && !os.IsNotExist(err) {
-				slog.Warn("Failed to remove idle .part file", fieldJobID, st.jobID, "path", st.partPath, "error", err)
-			}
+			slog.Warn("Removing idle chunked upload", fieldJobID, st.job.ID, "path", st.partPath)
+			s.closeChunkStateLocked(st)
 		}
 	}
 }
@@ -273,6 +320,9 @@ func (s *Server) sweepIdleChunkUploads(now time.Time) {
 func (st *chunkUploadState) writeChunk(offset int64, chunk []byte) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.closed {
+		return false, errChunkUploadClosed
+	}
 
 	end := offset + int64(len(chunk))
 	for off, length := range st.offsets {
@@ -332,22 +382,6 @@ func (st *chunkUploadState) progress() int64 {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.received
-}
-
-// finalize renames the completed .part file into its final output path.
-func (st *chunkUploadState) finalize() error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	finalPath := st.partPath[:len(st.partPath)-len(".part")]
-	// #nosec G703 -- partPath was validated against the allowed directories in resolveChunkTarget
-	if err := os.Rename(st.partPath, finalPath); err != nil {
-		return err
-	}
-	// #nosec G302 G703 -- final output keeps 0644, same as single-stream uploads (uploads.go); path validated in resolveChunkTarget
-	if err := os.Chmod(finalPath, 0o644); err != nil {
-		return err
-	}
-	return nil
 }
 
 // parseChunkParams validates the query parameters of a chunk upload request.

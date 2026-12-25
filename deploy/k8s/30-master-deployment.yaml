@@ -21,12 +21,13 @@ spec:
         app.kubernetes.io/component: master
       annotations:
         prometheus.io/scrape: "true"
+        prometheus.io/scheme: "https"
         prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: master
-          image: darkstream:latest # build with: docker build -t darkstream:latest --target master .
+          image: darkstream-master:latest # docker build -t darkstream-master:latest --target master .
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/darkstream/config.yaml"]
           ports:

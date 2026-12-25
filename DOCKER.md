@@ -25,6 +25,18 @@ docker-compose down
 docker-compose down -v
 ```
 
+### All-in-one (single container)
+
+The `all-in-one` service runs master and worker in one container. It uses the
+same port and database as the services above, so run one or the other:
+
+```bash
+docker-compose up -d all-in-one
+```
+
+With `DARKSTREAM_API_KEY` set, the master also needs TLS: mount a certificate
+valid for `localhost` and set `DARKSTREAM_TLS_CERT` and `DARKSTREAM_TLS_KEY`.
+
 ### Verify Services Are Running
 
 ```bash
@@ -108,12 +120,10 @@ docker run --rm -it \
 
 ### NVIDIA GPU Setup
 
-The worker service is pre-configured with full NVIDIA GPU support including:
-
-- **Base Image**: `nvidia/cuda:12.6.1-runtime-ubuntu24.04`
-- **GPU Libraries**: CUDA runtime, nvidia-utils, libnvidia-gl
-- **Vulkan Support**: mesa-vulkan-drivers, libvulkan1, vulkan-tools
-- **Graphics Libraries**: Mesa OpenGL, X11 libraries for compatibility
+The worker image is based on `ubuntu:24.04` with FFmpeg and the Vulkan loader
+(`libvulkan1`, `mesa-vulkan-drivers`). The NVIDIA libraries come from the host:
+the NVIDIA container runtime mounts those selected by
+`NVIDIA_DRIVER_CAPABILITIES`.
 
 ### Requirements
 
@@ -127,7 +137,7 @@ sudo apt-get install -y nvidia-docker2
 sudo systemctl restart docker
 
 # Verify installation
-docker run --rm --gpus all nvidia/cuda:12.6.1-runtime-ubuntu24.04 nvidia-smi
+docker run --rm --gpus all ubuntu nvidia-smi
 ```
 
 3. **NVIDIA Drivers** installed on host system
@@ -150,10 +160,10 @@ docker-compose exec worker1 nvidia-smi
 docker run --gpus all -d \
   --name darkstream-worker-1 \
   -e NVIDIA_VISIBLE_DEVICES=all \
-  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-  -v videos:/mnt/storage/videos \
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics \
+  -v worker_tmp:/tmp/converter-cache \
   --network darkstream \
-  darkstream:worker
+  darkstream:worker -url http://master:8080 -id worker-1
 ```
 
 ### GPU Environment Variables
@@ -161,8 +171,8 @@ docker run --gpus all -d \
 The following environment variables are set for GPU support:
 
 ```dockerfile
-NVIDIA_VISIBLE_DEVICES=all          # Expose all GPUs
-NVIDIA_DRIVER_CAPABILITIES=compute  # Enable compute capabilities
+NVIDIA_VISIBLE_DEVICES=all                                 # Expose all GPUs
+NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics  # video: NVENC/NVDEC, graphics: Vulkan
 ```
 
 ### Testing GPU Access
@@ -171,11 +181,8 @@ NVIDIA_DRIVER_CAPABILITIES=compute  # Enable compute capabilities
 # Check GPU availability in worker
 docker-compose exec worker1 nvidia-smi
 
-# Verify Vulkan support
-docker-compose exec worker1 vulkaninfo
-
-# Check CUDA libraries
-docker-compose exec worker1 ldconfig -p | grep cuda
+# Check the NVENC and CUDA libraries
+docker-compose exec worker1 ldconfig -p | grep -E "nvidia-encode|cuda"
 ```
 
 ### Troubleshooting GPU Issues
@@ -206,10 +213,13 @@ sudo systemctl restart docker
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DARKSTREAM_API_KEY` | _(unset)_ | API key used by workers started with `-url` and by the CLI when the master has `server.api_key` set |
+| `DARKSTREAM_API_KEY` | _(unset)_ | API key of the master (requires TLS), and the one workers and the CLI use to connect |
+| `DARKSTREAM_WORKER_TOKEN` | _(unset)_ | Token of a single worker, used instead of the API key |
+| `DARKSTREAM_TLS_CERT`, `DARKSTREAM_TLS_KEY` | _(unset)_ | Certificate and key files of the master |
+| `DARKSTREAM_SERVER_HOST`, `DARKSTREAM_SERVER_PORT` | config file | Listen address of the master |
+| `DARKSTREAM_LOG_LEVEL`, `DARKSTREAM_LOG_FORMAT` | config file | Logging of the master (also `LOG_LEVEL`, `LOG_FORMAT`) |
 
-Logging and connection settings are **not** read from environment variables:
-set `logging.level` / `logging.format` in the config files, and point workers
+Workers take their logging settings from their config file or the master. Point them
 at the master with `-url http://master:8080` (remote configuration mode) or
 `worker.master_url` in a mounted worker config.
 
@@ -260,7 +270,7 @@ docker-compose logs -f worker1
 
 ### Test connectivity between services
 ```bash
-docker-compose exec worker1 curl http://master:8080/healthz
+docker-compose exec master curl http://master:8080/healthz
 ```
 
 ### Rebuild services

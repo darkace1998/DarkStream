@@ -1,12 +1,15 @@
 // Package constants defines shared constants used across the video converter application.
 package constants
 
+import "time"
+
 // Job statuses
 const (
 	JobStatusPending    = "pending"
 	JobStatusProcessing = "processing"
 	JobStatusCompleted  = "completed"
 	JobStatusFailed     = "failed"
+	JobStatusCancelled  = "cancelled"
 )
 
 // Worker statuses
@@ -32,6 +35,16 @@ const (
 	DefaultMaxRetries       = 3
 	DefaultHeartbeatSeconds = 30
 	DefaultJobCheckSeconds  = 5
+	// WorkerOfflineSeconds is how long a worker may stay silent before the
+	// master treats it as offline and reassigns its jobs.
+	WorkerOfflineSeconds = 120
+	// MaxHeartbeatSeconds is the longest accepted heartbeat interval. It must
+	// stay well below WorkerOfflineSeconds, otherwise a healthy worker would be
+	// declared offline between two heartbeats.
+	MaxHeartbeatSeconds = 60
+	// DefaultJobTimeout is how long a job may stay in processing before the
+	// master takes it away from its worker.
+	DefaultJobTimeout = 2 * time.Hour
 )
 
 // Job priorities
@@ -69,6 +82,7 @@ const (
 // the wire per RFC 9110).
 const (
 	HeaderLogTail          = "X-Darkstream-Log-Tail"
+	HeaderJobMetadata      = "X-Darkstream-Job-Metadata"
 	HeaderWebhookEvent     = "X-Darkstream-Event"
 	HeaderWebhookDelivery  = "X-Darkstream-Delivery"
 	HeaderWebhookTimestamp = "X-Darkstream-Timestamp"

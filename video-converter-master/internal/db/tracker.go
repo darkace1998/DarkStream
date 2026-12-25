@@ -24,6 +24,9 @@ type Tracker struct {
 	db *sql.DB
 }
 
+// ErrWorkerNotFound is returned when an operation names an unknown worker
+var ErrWorkerNotFound = errors.New("worker not found")
+
 // ErrJobAlreadyExists is returned when attempting to create a job that already exists
 var ErrJobAlreadyExists = errors.New("job already exists")
 
@@ -212,7 +215,8 @@ func (t *Tracker) SetJobLogTail(jobID, tail string) {
 // PruneJobsOlderThan removes finished jobs (completed/failed/cancelled) whose
 // completion time is older than the cutoff. Pending/processing jobs are never
 // touched. Orphaned job_progress rows are removed as well. Returns the number
-// of deleted jobs.
+// of deleted jobs. Timestamps are stored as text including their UTC offset, so
+// they are compared via julianday() (see GetActiveWorkers).
 func (t *Tracker) PruneJobsOlderThan(cutoff time.Time) (int, error) {
 	// Run all deletes in one transaction on a single connection: a crash
 	// mid-prune must not leave a half-pruned state, and one commit is cheaper
@@ -241,7 +245,7 @@ func (t *Tracker) PruneJobsOlderThan(cutoff time.Time) (int, error) {
 	result, err := tx.Exec(`
 		DELETE FROM jobs
 		WHERE status IN ('completed', 'failed', 'cancelled')
-		  AND COALESCE(completed_at, created_at) < ?
+		  AND julianday(COALESCE(completed_at, created_at)) < julianday(?)
 	`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("failed to prune old jobs: %w", err)
@@ -253,10 +257,10 @@ func (t *Tracker) PruneJobsOlderThan(cutoff time.Time) (int, error) {
 	if _, err := tx.Exec(`DELETE FROM job_progress WHERE job_id NOT IN (SELECT id FROM jobs)`); err != nil {
 		slog.Warn("Failed to remove orphaned job progress rows", "error", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM webhook_deliveries WHERE ts < ?`, cutoff); err != nil {
+	if _, err := tx.Exec(`DELETE FROM webhook_deliveries WHERE julianday(ts) < julianday(?)`, cutoff); err != nil {
 		slog.Warn("Failed to prune webhook deliveries", "error", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM audit_log WHERE ts < ?`, cutoff); err != nil {
+	if _, err := tx.Exec(`DELETE FROM audit_log WHERE julianday(ts) < julianday(?)`, cutoff); err != nil {
 		slog.Warn("Failed to prune audit log", "error", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -319,7 +323,7 @@ func (t *Tracker) ListWebhookDeliveries(limit int) ([]WebhookDelivery, error) {
 		return nil, fmt.Errorf("failed to list webhook deliveries: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var out []WebhookDelivery
+	out := make([]WebhookDelivery, 0)
 	for rows.Next() {
 		var d WebhookDelivery
 		if err := rows.Scan(&d.ID, &d.TS, &d.Event, &d.JobID, &d.URL, &d.Attempts, &d.StatusCode, &d.Error); err != nil {
@@ -625,15 +629,36 @@ func (t *Tracker) UpdateJob(job *models.Job) error {
 	return nil
 }
 
-// SetWorkerStatus sets the status of a specific worker
+// SetWorkerStatus sets the status of a specific worker. It returns
+// ErrWorkerNotFound when the worker has never registered.
 func (t *Tracker) SetWorkerStatus(workerID, status string) error {
-	_, err := t.db.Exec(`
+	matched, err := t.execJobTransition(`
 		UPDATE workers
 		SET status = ?
 		WHERE id = ?
 	`, status, workerID)
 	if err != nil {
 		return fmt.Errorf("failed to set worker status: %w", err)
+	}
+	if !matched {
+		return ErrWorkerNotFound
+	}
+	return nil
+}
+
+// ResumeWorker lifts a worker's pause. A worker that is not paused keeps its
+// status, so resuming cannot make an offline worker look online.
+func (t *Tracker) ResumeWorker(workerID string) error {
+	matched, err := t.execJobTransition(`
+		UPDATE workers
+		SET status = CASE WHEN status = 'paused' THEN 'online' ELSE status END
+		WHERE id = ?
+	`, workerID)
+	if err != nil {
+		return fmt.Errorf("failed to resume worker: %w", err)
+	}
+	if !matched {
+		return ErrWorkerNotFound
 	}
 	return nil
 }
@@ -671,8 +696,6 @@ func (t *Tracker) UpdateWorkerHeartbeat(hb *models.WorkerHeartbeat) error {
 	return nil
 }
 
-// GetJobStats returns statistics about job statuses
-
 // HasJobWithSourceChecksum checks if a job already exists with the given source checksum
 // and has a status other than 'failed' or 'cancelled'.
 func (t *Tracker) HasJobWithSourceChecksum(checksum string) (bool, error) {
@@ -693,6 +716,7 @@ func (t *Tracker) HasJobWithSourceChecksum(checksum string) (bool, error) {
 	return count > 0, nil
 }
 
+// GetJobStats returns statistics about job statuses
 func (t *Tracker) GetJobStats() (map[string]any, error) {
 	stats := make(map[string]any)
 
@@ -1407,6 +1431,34 @@ func (t *Tracker) MarkJobCancelled(jobID, errorMessage string, expectedStartedAt
 	return matched, nil
 }
 
+// RefreshJobSource stores a new source checksum on an existing job whose source
+// file changed. With requeue set the job additionally becomes pending again as
+// if it had just been discovered. existing guards against concurrent changes:
+// nothing is updated when the job moved on since it was read.
+func (t *Tracker) RefreshJobSource(existing *models.Job, checksum, outputPath string, requeue bool) (bool, error) {
+	query := `UPDATE jobs SET source_checksum = ?`
+	args := []any{checksum}
+	if requeue {
+		query += `, status = 'pending', output_path = ?, worker_id = '', started_at = NULL,
+			completed_at = NULL, error_message = '', retry_count = 0,
+			output_size = NULL, output_checksum = ''`
+		args = append(args, outputPath)
+	}
+	query += ` WHERE id = ? AND status = ? AND COALESCE(source_checksum, '') = ?`
+	args = append(args, existing.ID, existing.Status, existing.SourceChecksum)
+
+	matched, err := t.execJobTransition(query, args...)
+	if err != nil {
+		return false, fmt.Errorf("failed to refresh job source: %w", err)
+	}
+	if matched && requeue {
+		if delErr := t.DeleteJobProgress(existing.ID); delErr != nil {
+			slog.Warn("Failed to clear progress for requeued job", "job_id", existing.ID, "error", delErr)
+		}
+	}
+	return matched, nil
+}
+
 // SetJobOutputPath updates where a job's converted output is stored.
 func (t *Tracker) SetJobOutputPath(jobID, outputPath string) error {
 	_, err := t.db.Exec(`UPDATE jobs SET output_path = ? WHERE id = ?`, outputPath, jobID)
@@ -1532,6 +1584,7 @@ func (t *Tracker) UpdateJobProgress(progress *models.JobProgress) error {
 		INSERT INTO job_progress (job_id, worker_id, progress, fps, stage, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(job_id) DO UPDATE SET
+			worker_id = excluded.worker_id,
 			progress = excluded.progress,
 			fps = excluded.fps,
 			stage = excluded.stage,
@@ -1747,13 +1800,9 @@ func (t *Tracker) initSchema() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-	CREATE INDEX IF NOT EXISTS idx_jobs_source_checksum ON jobs(source_checksum);
 	CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts);
 	CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_ts ON webhook_deliveries(ts);
 	CREATE INDEX IF NOT EXISTS idx_jobs_worker_id ON jobs(worker_id);
-	-- Composite covering the worker claim hot path (WHERE status='pending'
-	-- ORDER BY priority DESC, created_at ASC) so polls don't sort all pending rows.
-	CREATE INDEX IF NOT EXISTS idx_jobs_pending_queue ON jobs(status, priority DESC, created_at ASC);
 	-- Covers "WHERE status=? ORDER BY created_at DESC" list queries.
 	CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at DESC);
 	`
@@ -1788,9 +1837,17 @@ func (t *Tracker) initSchema() error {
 		return fmt.Errorf("failed to migrate priority column: %w", err)
 	}
 
-	_, err = t.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority)`)
+	// Indexes on migrated columns can only be created once the migrations ran:
+	// on a database from an older version the columns do not exist before.
+	_, err = t.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_jobs_source_checksum ON jobs(source_checksum);
+		CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority);
+		-- Composite covering the worker claim hot path (WHERE status='pending'
+		-- ORDER BY priority DESC, created_at ASC) so polls don't sort all pending rows.
+		CREATE INDEX IF NOT EXISTS idx_jobs_pending_queue ON jobs(status, priority DESC, created_at ASC);
+	`)
 	if err != nil {
-		return fmt.Errorf("failed to create priority index: %w", err)
+		return fmt.Errorf("failed to create indexes on migrated columns: %w", err)
 	}
 
 	// Add video metadata columns if they don't exist (migration)

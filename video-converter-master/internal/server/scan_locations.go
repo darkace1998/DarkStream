@@ -30,7 +30,7 @@ type scanLocationRequest struct {
 	ScanIntervalSec  int64    `json:"scan_interval_sec"`
 	EnableWatch      bool     `json:"enable_watch"`
 	VideoExtensions  []string `json:"video_extensions"`
-	RecursiveDepth   int      `json:"recursive_depth"`
+	RecursiveDepth   *int     `json:"recursive_depth"` // omitted = unlimited, 0 = root only
 	MinFileSize      int64    `json:"min_file_size"`
 	MaxFileSize      int64    `json:"max_file_size"`
 	SkipHiddenFiles  bool     `json:"skip_hidden_files"`
@@ -168,7 +168,8 @@ func (s *Server) deleteScanLocation(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) scanLocationNow(w http.ResponseWriter, _ *http.Request, id string) {
+func (s *Server) scanLocationNow(w http.ResponseWriter, r *http.Request, id string) {
+	s.auditRequest(r, "scan-location.scan-now")
 	if err := s.locMgr.ScanNow(id); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -192,7 +193,7 @@ func (req *scanLocationRequest) toModel() (models.ScanLocation, *config.Validati
 		ScanInterval:     time.Duration(req.ScanIntervalSec) * time.Second,
 		EnableWatch:      req.EnableWatch,
 		VideoExtensions:  req.VideoExtensions,
-		RecursiveDepth:   req.RecursiveDepth,
+		RecursiveDepth:   -1,
 		MinFileSize:      req.MinFileSize,
 		MaxFileSize:      req.MaxFileSize,
 		SkipHiddenFiles:  req.SkipHiddenFiles,
@@ -200,6 +201,9 @@ func (req *scanLocationRequest) toModel() (models.ScanLocation, *config.Validati
 		ReplaceSource:    req.ReplaceSource,
 		DetectDuplicates: req.DetectDuplicates,
 		Priority:         req.Priority,
+	}
+	if req.RecursiveDepth != nil {
+		loc.RecursiveDepth = *req.RecursiveDepth
 	}
 
 	var errs []config.ValidationError
@@ -215,7 +219,7 @@ func (req *scanLocationRequest) toModel() (models.ScanLocation, *config.Validati
 	} else if info, statErr := os.Stat(loc.RootPath); statErr != nil || !info.IsDir() {
 		add("root_path", "must be an existing directory")
 	}
-	if loc.OutputBase == "" {
+	if loc.OutputBase == "" && !loc.ReplaceSource {
 		add("output_base", "is required")
 	}
 	if loc.Engines < 1 || loc.Engines > 64 {
@@ -258,8 +262,13 @@ func validateScanTuning(loc *models.ScanLocation, add func(field, msg string)) {
 	if len(loc.VideoExtensions) == 0 {
 		loc.VideoExtensions = []string{".mp4", ".mkv", ".mov", ".avi", ".flv", ".webm", ".m4v"}
 	}
-	if loc.RecursiveDepth == 0 {
-		loc.RecursiveDepth = -1
+	if loc.RecursiveDepth < -1 {
+		add("recursive_depth", "must be -1 (unlimited), 0 (root only) or a positive depth")
+	}
+	if loc.MinFileSize < 0 || loc.MaxFileSize < 0 {
+		add("min_file_size", "file size limits must not be negative")
+	} else if loc.MaxFileSize > 0 && loc.MinFileSize > loc.MaxFileSize {
+		add("min_file_size", "must not be larger than max_file_size")
 	}
 	switch {
 	case loc.Priority == nil:

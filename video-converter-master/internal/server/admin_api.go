@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,8 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/darkace1998/video-converter-common/models"
-	"gopkg.in/yaml.v3"
+	"github.com/darkace1998/video-converter-common/configcheck"
 )
 
 // ValidateConfig handles validating a configuration file
@@ -40,7 +38,7 @@ func (s *Server) ValidateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	errors := validateConfigContent(configType, body)
+	errors := configcheck.Validate(configType, body)
 
 	w.Header().Set("Content-Type", contentTypeJSON)
 	response := map[string]any{
@@ -63,69 +61,6 @@ func parseInt(s string) (int, error) {
 		return 0, fmt.Errorf("failed to parse integer: %w", err)
 	}
 	return n, nil
-}
-
-// validateConfigContent validates config YAML content
-func validateConfigContent(configType string, content []byte) []string {
-	var errors []string
-
-	// Basic YAML structure check
-	if len(content) == 0 {
-		return []string{"Empty configuration"}
-	}
-
-	// Type-specific validation
-	switch configType {
-	case "master":
-		var cfg models.MasterConfig
-		dec := yaml.NewDecoder(bytes.NewReader(content))
-		dec.KnownFields(true)
-		err := dec.Decode(&cfg)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("YAML parsing error: %v", err))
-			return errors
-		}
-
-		// Validate required fields
-		if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
-			errors = append(errors, "Invalid server port (must be 1-65535)")
-		}
-		if cfg.Scanner.RootPath == "" {
-			errors = append(errors, "Scanner root_path is required")
-		}
-		if len(cfg.Scanner.VideoExtensions) == 0 {
-			errors = append(errors, "At least one video extension is required")
-		}
-		if cfg.Scanner.OutputBase == "" {
-			errors = append(errors, "Scanner output_base is required")
-		}
-		if cfg.Database.Path == "" {
-			errors = append(errors, "Database path is required")
-		}
-
-	case "worker":
-		var cfg models.WorkerConfig
-		dec := yaml.NewDecoder(bytes.NewReader(content))
-		dec.KnownFields(true)
-		err := dec.Decode(&cfg)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("YAML parsing error: %v", err))
-			return errors
-		}
-
-		// Validate required fields
-		if cfg.Worker.ID == "" {
-			errors = append(errors, "Worker ID is required")
-		}
-		if cfg.Worker.MasterURL == "" {
-			errors = append(errors, "Worker master_url is required")
-		}
-		if cfg.Worker.Concurrency <= 0 {
-			errors = append(errors, "Worker concurrency must be positive")
-		}
-	}
-
-	return errors
 }
 
 // handleConfig routes GET/POST requests to appropriate config handlers
@@ -161,6 +96,7 @@ func (s *Server) HandleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditRequest(r, "admin.backup")
+	extendTransferDeadline(w)
 
 	backupDir := s.masterCfg.Database.BackupDir
 	if backupDir == "" {

@@ -57,20 +57,7 @@ func (f *fakeChunkMaster) handler(t *testing.T, w http.ResponseWriter, r *http.R
 	if _, dup := f.received[offset]; !dup {
 		f.received[offset] = int64(len(body))
 	}
-	var got int64
-	covered := int64(0)
-	for off, ln := range f.received {
-		if off != covered {
-			// gap: not complete
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(map[string]any{"received": sum(f.received), "complete": false}); err != nil {
-				t.Errorf("encode: %v", err)
-			}
-			return
-		}
-		covered += ln
-	}
-	got = covered
+	got := sum(f.received) // the chunks never overlap
 	complete := got == total
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]any{"received": got, "complete": complete}); err != nil {
@@ -109,7 +96,7 @@ func TestUploadConvertedVideoChunkedAssemblesFile(t *testing.T) {
 	var mu sync.Mutex
 	var progressCalls int
 	var lastTransferred, lastTotal int64
-	err := mc.UploadConvertedVideoChunked("job-1", path, func(transferred, total int64) {
+	err := mc.UploadConvertedVideoChunked("job-1", path, nil, func(transferred, total int64) {
 		mu.Lock()
 		defer mu.Unlock()
 		progressCalls++
@@ -147,7 +134,7 @@ func TestUploadConvertedVideoChunkedUnsupportedFallsBack(t *testing.T) {
 	mc := New(srv.URL, "worker-1", false)
 	mc.SetChunkSize(4)
 
-	err := mc.UploadConvertedVideoChunked("job-2", path, nil)
+	err := mc.UploadConvertedVideoChunked("job-2", path, nil, nil)
 	if !errors.Is(err, ErrChunkedUploadUnsupported) {
 		t.Fatalf("expected ErrChunkedUploadUnsupported, got %v", err)
 	}
@@ -163,7 +150,7 @@ func TestUploadConvertedVideoChunkedEmptyFileRefused(t *testing.T) {
 	defer srv.Close()
 
 	mc := New(srv.URL, "worker-1", false)
-	err := mc.UploadConvertedVideoChunked("job-3", path, nil)
+	err := mc.UploadConvertedVideoChunked("job-3", path, nil, nil)
 	if err == nil || errors.Is(err, ErrChunkedUploadUnsupported) {
 		t.Fatalf("expected a refusal error for empty file, got %v", err)
 	}
@@ -197,7 +184,7 @@ func TestUploadConvertedVideoChunkedRetriesTransientError(t *testing.T) {
 	mc := New(srv.URL, "worker-1", false)
 	mc.SetChunkSize(int64(len(content))) // single chunk
 
-	err := mc.UploadConvertedVideoChunked("job-4", path, nil)
+	err := mc.UploadConvertedVideoChunked("job-4", path, nil, nil)
 	if err != nil {
 		t.Fatalf("expected retry to succeed, got %v", err)
 	}

@@ -15,7 +15,14 @@ spec:
       app.kubernetes.io/name: darkstream
       app.kubernetes.io/component: master
   endpoints:
-    - port: http
+    - port: https
+      scheme: https
+      tlsConfig:
+        serverName: darkstream-master.darkstream.svc.cluster.local
+        ca:
+          secret:
+            name: darkstream-tls
+            key: tls.crt
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s

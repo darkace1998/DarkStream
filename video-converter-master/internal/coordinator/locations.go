@@ -5,15 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
+	"github.com/darkace1998/video-converter-common/utils"
 	"github.com/darkace1998/video-converter-master/internal/db"
 	"github.com/darkace1998/video-converter-master/internal/metrics"
 	"github.com/darkace1998/video-converter-master/internal/scanner"
 	"github.com/darkace1998/video-converter-master/internal/server"
+	"github.com/fsnotify/fsnotify"
 )
 
 // LocationManager runs one scan pool (and optional fsnotify watcher) per
@@ -39,6 +44,8 @@ type locationRuntime struct {
 	ctx      context.Context //nolint:containedctx // per-location lifecycle context
 	running  atomic.Bool
 	scanning atomic.Bool
+	// rescan requests one more pass after the running one (see requestScan).
+	rescan atomic.Bool
 }
 
 // NewLocationManager creates a LocationManager. srv may be nil in tests.
@@ -145,6 +152,9 @@ func (m *LocationManager) List() []models.LocationStatus {
 	for _, rt := range m.runtimes {
 		out = append(out, models.LocationStatus{ScanLocation: rt.loc, Running: rt.running.Load()})
 	}
+	// Map iteration order is random; keep the list (and the config file written
+	// from it) stable.
+	slices.SortFunc(out, func(a, b models.LocationStatus) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 
@@ -179,19 +189,15 @@ func (m *LocationManager) run(rt *locationRuntime, ctx context.Context) {
 	rt.running.Store(true)
 	defer rt.running.Store(false)
 
-	m.scanOnce(rt)
-
-	if rt.loc.ScanInterval > 0 {
-		m.wg.Add(1)
-		go m.periodicScan(rt, ctx)
-	}
-
+	// Watch before the initial scan: files that appear while it runs (possibly
+	// for hours on a large library) would otherwise be missed.
 	if rt.loc.EnableWatch {
 		watcher, err := scanner.NewWatcher(rt.scanner)
 		if err != nil {
 			slog.Error("Failed to initialize file system watcher", "location", rt.loc.ID, "error", err)
 		} else if err := watcher.Start(); err != nil {
 			slog.Error("Failed to start file system watcher", "location", rt.loc.ID, "error", err)
+			_ = watcher.Close()
 		} else {
 			rt.watcher = watcher
 			m.wg.Add(1)
@@ -199,8 +205,26 @@ func (m *LocationManager) run(rt *locationRuntime, ctx context.Context) {
 		}
 	}
 
+	m.scanOnce(rt)
+
+	if rt.loc.ScanInterval > 0 {
+		m.wg.Add(1)
+		go m.periodicScan(rt, ctx)
+	}
+
 	<-ctx.Done()
 	slog.Info("Scan location stopping", "location", rt.loc.ID)
+}
+
+// requestScan makes sure a complete scan pass starts after this call, even when
+// a scan is currently running.
+func (m *LocationManager) requestScan(rt *locationRuntime) {
+	rt.rescan.Store(true)
+	m.wg.Go(func() {
+		for rt.ctx.Err() == nil && !rt.scanning.Load() && rt.rescan.Swap(false) {
+			m.scanOnce(rt)
+		}
+	})
 }
 
 // scanOnce runs one parallel scan pass of the location and inserts new jobs.
@@ -213,7 +237,12 @@ func (m *LocationManager) scanOnce(rt *locationRuntime) {
 		slog.Debug("Scan already in progress, skipping", "location", rt.loc.ID)
 		return
 	}
-	defer rt.scanning.Store(false)
+	defer func() {
+		rt.scanning.Store(false)
+		if rt.rescan.Load() {
+			m.requestScan(rt)
+		}
+	}()
 
 	jobs, stats, err := rt.scanner.ScanDirectoryParallelCtx(rt.ctx, rt.loc.Engines)
 	if err != nil {
@@ -224,7 +253,7 @@ func (m *LocationManager) scanOnce(rt *locationRuntime) {
 		slog.Error("Scan failed", "location", rt.loc.ID, "error", err)
 		return
 	}
-	m.insertJobs(rt.loc.ID, jobs)
+	newJobs := m.insertJobs(rt.loc.ID, jobs)
 	metrics.New().RecordScan(rt.loc.ID, stats.Duration.Seconds(), stats.Hashed, stats.SkippedUnchanged, stats.SkippedOutput, stats.Duplicates, stats.Files)
 	slog.Info("Scan complete",
 		"location", rt.loc.ID,
@@ -234,7 +263,7 @@ func (m *LocationManager) scanOnce(rt *locationRuntime) {
 		"videos", stats.Videos,
 		"hashed", stats.Hashed,
 		"skipped_unchanged", stats.SkippedUnchanged,
-		"new_jobs", stats.Jobs,
+		"new_jobs", newJobs,
 		"duration", stats.Duration,
 	)
 }
@@ -254,13 +283,14 @@ func (m *LocationManager) periodicScan(rt *locationRuntime, ctx context.Context)
 	}
 }
 
-// insertJobs stores scanned jobs, ignoring duplicates.
-func (m *LocationManager) insertJobs(locationID string, jobs []*models.Job) {
+// insertJobs stores scanned jobs and returns how many were new.
+func (m *LocationManager) insertJobs(locationID string, jobs []*models.Job) int {
 	newJobs := 0
 	for _, job := range jobs {
 		err := m.db.CreateJob(job)
 		if err != nil {
 			if errors.Is(err, db.ErrJobAlreadyExists) {
+				m.refreshExistingJob(locationID, job)
 				continue
 			}
 			slog.Error("Failed to create job", "location", locationID, "job_id", job.ID, "error", err)
@@ -273,6 +303,55 @@ func (m *LocationManager) insertJobs(locationID string, jobs []*models.Job) {
 	}
 	if newJobs > 0 {
 		slog.Info("Inserted new jobs from scan", "location", locationID, "count", newJobs)
+	}
+	return newJobs
+}
+
+// refreshExistingJob updates the stored job of a source whose content changed
+// since it was queued, for example a file that was discovered while it was still
+// being copied. Without this the worker's download never matches the outdated
+// checksum and the job fails for good. Jobs that already ran against the old
+// content are queued again.
+func (m *LocationManager) refreshExistingJob(locationID string, job *models.Job) {
+	if job.SourceChecksum == "" {
+		return
+	}
+	existing, err := m.db.GetJobByID(job.ID)
+	if err != nil {
+		slog.Warn("Failed to load existing job", "location", locationID, "job_id", job.ID, "error", err)
+		return
+	}
+	if existing.SourceChecksum == job.SourceChecksum {
+		return
+	}
+
+	// Digests of different length come from different hash algorithms and say
+	// nothing about the content.
+	changed := existing.SourceChecksum != "" && len(existing.SourceChecksum) == len(job.SourceChecksum)
+	completed := existing.Status == constants.JobStatusCompleted
+
+	// A completed replace-source job leaves its own output at the source path.
+	if completed && job.OutputPath == job.SourcePath {
+		checksum, hashErr := utils.CalculateFileHash(job.SourcePath, utils.HashAlgoSHA256)
+		if hashErr != nil || existing.OutputChecksum == "" {
+			return
+		}
+		if checksum == existing.OutputChecksum {
+			if err := m.db.RecordKnownOutput(job.SourceChecksum, job.SourcePath); err != nil {
+				slog.Warn("Failed to record known output", "job_id", job.ID, "error", err)
+			}
+			return
+		}
+	}
+
+	requeue := changed && (completed || existing.Status == constants.JobStatusFailed)
+	updated, err := m.db.RefreshJobSource(existing, job.SourceChecksum, job.OutputPath, requeue)
+	if err != nil {
+		slog.Error("Failed to refresh job of changed source", "location", locationID, "job_id", job.ID, "error", err)
+		return
+	}
+	if updated && requeue {
+		slog.Info("Source changed, job queued again", "location", locationID, "job_id", job.ID, "previous_status", existing.Status)
 	}
 }
 
@@ -291,7 +370,9 @@ func (m *LocationManager) listenWatcherEvents(rt *locationRuntime, w *scanner.Wa
 			}
 			err := m.db.CreateJob(job)
 			if err != nil {
-				if !errors.Is(err, db.ErrJobAlreadyExists) {
+				if errors.Is(err, db.ErrJobAlreadyExists) {
+					m.refreshExistingJob(rt.loc.ID, job)
+				} else {
 					slog.Error("Failed to insert job from watcher", "location", rt.loc.ID, "job_id", job.ID, "error", err)
 				}
 			} else {
@@ -305,6 +386,10 @@ func (m *LocationManager) listenWatcherEvents(rt *locationRuntime, w *scanner.Wa
 				return
 			}
 			slog.Error("Watcher reported error", "location", rt.loc.ID, "error", err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				// Events were dropped; only a full pass finds the missed files.
+				m.requestScan(rt)
+			}
 		}
 	}
 }

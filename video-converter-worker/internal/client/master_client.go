@@ -43,12 +43,6 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // ErrNoJobsAvailable is returned when no jobs are available from the master
 var ErrNoJobsAvailable = errors.New("no jobs available")
 
-// Throttling constants
-const (
-	// ThrottleMaxWaitDuration is the maximum time to wait when rate limiting
-	ThrottleMaxWaitDuration = 100 * time.Millisecond
-)
-
 // Request parameter and log field names shared across master API calls.
 const (
 	paramWorkerID = "worker_id"
@@ -63,8 +57,8 @@ type MasterClient struct {
 	gpuAvailable         bool
 	downloadTimeout      time.Duration
 	uploadTimeout        time.Duration
-	bandwidthLimit       int64 // bytes per second (0 = unlimited)
-	chunkSize            int64 // chunk size in bytes for chunked uploads (0 = disabled)
+	bandwidth            *bandwidthLimiter // shared by all transfers (nil = unlimited)
+	chunkSize            int64             // chunk size in bytes for chunked uploads (0 = disabled)
 	enableResumeDownload bool
 	apiKey               string
 	token                string          // per-worker bearer token; preferred over apiKey when set
@@ -108,7 +102,6 @@ func New(baseURL, workerID string, gpuAvailable bool) *MasterClient {
 		gpuAvailable:         gpuAvailable,
 		downloadTimeout:      30 * time.Minute,
 		uploadTimeout:        30 * time.Minute,
-		bandwidthLimit:       0,
 		enableResumeDownload: false,
 		apiKey:               "",
 	}
@@ -132,10 +125,13 @@ func (mc *MasterClient) ReportJobLog(jobID, logTail string) error {
 	if logTail == "" {
 		return nil
 	}
+	if err := utils.ValidateSecureTransport(mc.baseURL, mc.hasCredential()); err != nil {
+		return err
+	}
 	payload := map[string]string{
-		"job_id":    jobID,
-		"worker_id": mc.workerID,
-		"log_tail":  logTail,
+		paramJobID:    jobID,
+		paramWorkerID: mc.workerID,
+		"log_tail":    logTail,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -185,9 +181,21 @@ func (mc *MasterClient) SetTransferTimeouts(downloadTimeout, uploadTimeout time.
 	mc.uploadTimeout = uploadTimeout
 }
 
-// SetBandwidthLimit sets the bandwidth limit in bytes per second (0 = unlimited)
+// SetBandwidthLimit sets the bandwidth limit in bytes per second for all
+// concurrent transfers of this client together (0 = unlimited)
 func (mc *MasterClient) SetBandwidthLimit(bytesPerSecond int64) {
-	mc.bandwidthLimit = bytesPerSecond
+	mc.bandwidth = nil
+	if bytesPerSecond > 0 {
+		mc.bandwidth = newBandwidthLimiter(bytesPerSecond)
+	}
+}
+
+// throttle applies the bandwidth limit to reader.
+func (mc *MasterClient) throttle(reader io.Reader) io.Reader {
+	if mc.bandwidth == nil {
+		return reader
+	}
+	return &ThrottledReader{reader: reader, limiter: mc.bandwidth}
 }
 
 // SetEnableResumeDownload enables or disables resume support for downloads
@@ -369,50 +377,66 @@ func (mc *MasterClient) ReportJobComplete(jobID string, outputSize int64) error 
 	return nil
 }
 
-// ReportJobFailed reports job failure to the master
+// Failure reports use their own deadline and retries, see ReportJobFailed.
+const (
+	failureReportTimeout  = 45 * time.Second
+	failureReportAttempts = 3
+)
+
+// ReportJobFailed reports job failure to the master. It does not use the
+// client's context: that one is already cancelled when a job fails because the
+// worker shuts down, and without the report the job would stay assigned to this
+// worker until the master's job timeout.
 func (mc *MasterClient) ReportJobFailed(jobID, errorMsg, logTail string) error {
 	if err := utils.ValidateSecureTransport(mc.baseURL, mc.hasCredential()); err != nil {
 		return err
 	}
-	payload := map[string]any{
+	body, err := json.Marshal(map[string]any{
 		paramJobID:      jobID,
 		paramWorkerID:   mc.workerID,
 		"error_message": errorMsg,
 		"log_tail":      logTail,
-	}
-
-	body, err := json.Marshal(payload)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
-
 	requestURL, err := utils.BuildURL(mc.baseURL, "/api/worker/job-failed", nil)
 	if err != nil {
 		return fmt.Errorf("failed to build request URL: %w", err)
 	}
-	req, err := http.NewRequestWithContext(mc.reqContext(), http.MethodPost, requestURL, bytes.NewReader(body))
+
+	ctx, cancel := context.WithTimeout(context.Background(), failureReportTimeout)
+	defer cancel()
+	for attempt := 1; ; attempt++ {
+		err = mc.postJSON(ctx, requestURL, body)
+		if err == nil || isPermanentHTTPError(err) || attempt == failureReportAttempts {
+			return err
+		}
+		slog.Warn("Failed to report job failure, retrying", paramJobID, jobID, "attempt", attempt, "error", err)
+		if sleepWithContext(ctx, time.Duration(attempt)*time.Second) != nil {
+			return err
+		}
+	}
+}
+
+// postJSON sends a JSON body and expects 200 OK.
+func (mc *MasterClient) postJSON(ctx context.Context, requestURL string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-
 	req.Header.Set("Content-Type", "application/json")
 	mc.addAuthHeader(req)
 
 	resp, err := mc.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to report job failed: %w", err)
+		return fmt.Errorf("request failed: %w", err)
 	}
-	defer func() {
-		cerr := resp.Body.Close()
-		if cerr != nil {
-			slog.Warn("Failed to close response body", "error", cerr)
-		}
-	}()
-
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		message, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return &httpStatusError{statusCode: resp.StatusCode, body: string(message)}
 	}
-
 	return nil
 }
 
@@ -542,6 +566,12 @@ func isPermanentHTTPError(err error) bool {
 
 // DownloadSourceVideo downloads the source video file from the master
 func (mc *MasterClient) DownloadSourceVideo(jobID, outputPath string) error {
+	return mc.DownloadSourceVideoWithProgress(jobID, outputPath, nil)
+}
+
+// DownloadSourceVideoWithProgress downloads the source video and reports the
+// transferred bytes to progressCallback (may be nil).
+func (mc *MasterClient) DownloadSourceVideoWithProgress(jobID, outputPath string, progressCallback ProgressCallback) error {
 	// Retry logic with exponential backoff
 	maxRetries := 3
 	baseDelay := 2 * time.Second
@@ -558,7 +588,7 @@ func (mc *MasterClient) DownloadSourceVideo(jobID, outputPath string) error {
 			}
 		}
 
-		err := mc.downloadSourceVideoAttempt(jobID, outputPath, nil)
+		err := mc.downloadSourceVideoAttempt(jobID, outputPath, progressCallback)
 		if err == nil {
 			return nil
 		}
@@ -576,78 +606,6 @@ func (mc *MasterClient) DownloadSourceVideo(jobID, outputPath string) error {
 	return errors.New("unexpected error: failed to download video after retries")
 }
 
-// ThrottledReader wraps an io.Reader with bandwidth throttling using token bucket algorithm
-type ThrottledReader struct {
-	reader      io.Reader
-	bytesPerSec int64
-	tokens      int64 // Available tokens (bytes we can read)
-	lastRefill  time.Time
-	mu          sync.Mutex
-}
-
-// NewThrottledReader creates a new ThrottledReader
-func NewThrottledReader(reader io.Reader, bytesPerSec int64) *ThrottledReader {
-	return &ThrottledReader{
-		reader:      reader,
-		bytesPerSec: bytesPerSec,
-		tokens:      bytesPerSec, // Start with 1 second worth of tokens
-		lastRefill:  time.Now(),
-	}
-}
-
-// Read implements io.Reader with bandwidth throttling using token bucket
-func (tr *ThrottledReader) Read(p []byte) (int, error) {
-	tr.mu.Lock()
-
-	// Refill tokens based on elapsed time
-	now := time.Now()
-	elapsed := now.Sub(tr.lastRefill)
-	tokensToAdd := int64(float64(tr.bytesPerSec) * elapsed.Seconds())
-	if tokensToAdd > 0 {
-		tr.tokens += tokensToAdd
-		// Cap tokens at 1 second worth (burst limit)
-		if tr.tokens > tr.bytesPerSec {
-			tr.tokens = tr.bytesPerSec
-		}
-		tr.lastRefill = now
-	}
-
-	// If no tokens available, wait for minimum refill
-	if tr.tokens <= 0 {
-		// Calculate wait time to get at least some tokens
-		waitDuration := min(time.Duration(float64(time.Second)*float64(len(p))/float64(tr.bytesPerSec)), ThrottleMaxWaitDuration)
-		tr.mu.Unlock()
-		time.Sleep(waitDuration)
-		tr.mu.Lock()
-		// Refill after waiting
-		tr.tokens += int64(float64(tr.bytesPerSec) * waitDuration.Seconds())
-		tr.lastRefill = time.Now()
-	}
-
-	// Limit read size based on available tokens
-	maxRead := len(p)
-	if int64(maxRead) > tr.tokens {
-		maxRead = int(tr.tokens)
-	}
-	if maxRead <= 0 {
-		maxRead = 1 // Always read at least 1 byte to make progress
-	}
-
-	tr.mu.Unlock()
-
-	n, err := tr.reader.Read(p[:maxRead])
-
-	tr.mu.Lock()
-	tr.tokens -= int64(n)
-	tr.mu.Unlock()
-
-	if err != nil && err != io.EOF {
-		return n, fmt.Errorf("read error: %w", err)
-	}
-	//nolint:wrapcheck // io.EOF is a sentinel value and should not be wrapped
-	return n, err
-}
-
 // UploadConvertedVideo uploads the converted video file to the master
 func (mc *MasterClient) UploadConvertedVideo(jobID, filePath string) error {
 	return mc.UploadConvertedVideoWithMetadata(jobID, filePath, nil)
@@ -657,6 +615,16 @@ func (mc *MasterClient) UploadConvertedVideo(jobID, filePath string) error {
 // the source metadata extracted for the job (may be nil), which the master
 // stores alongside the job.
 func (mc *MasterClient) UploadConvertedVideoWithMetadata(jobID, filePath string, metadata *models.Job) error {
+	return mc.uploadConvertedVideo(jobID, filePath, nil, metadata)
+}
+
+// UploadConvertedVideoWithProgress uploads the converted video and reports the
+// transferred bytes to progressCallback.
+func (mc *MasterClient) UploadConvertedVideoWithProgress(jobID, filePath string, progressCallback ProgressCallback) error {
+	return mc.uploadConvertedVideo(jobID, filePath, progressCallback, nil)
+}
+
+func (mc *MasterClient) uploadConvertedVideo(jobID, filePath string, progressCallback ProgressCallback, metadata *models.Job) error {
 	// Retry logic with exponential backoff
 	maxRetries := 3
 	baseDelay := 2 * time.Second
@@ -673,7 +641,7 @@ func (mc *MasterClient) UploadConvertedVideoWithMetadata(jobID, filePath string,
 			}
 		}
 
-		err := mc.uploadConvertedVideoAttempt(jobID, filePath, nil, metadata)
+		err := mc.uploadConvertedVideoAttempt(jobID, filePath, progressCallback, metadata)
 		if err == nil {
 			return nil
 		}
@@ -748,68 +716,6 @@ func (pr *ProgressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// DownloadSourceVideoWithProgress downloads the source video file from the master with progress tracking
-func (mc *MasterClient) DownloadSourceVideoWithProgress(jobID, outputPath string, progressCallback ProgressCallback) error {
-	// Retry logic with exponential backoff
-	maxRetries := 3
-	baseDelay := 2 * time.Second
-
-	for attempt := range make([]struct{}, maxRetries) {
-		if attempt > 0 {
-			// Safe bit shift with bounded attempt value (0-2 range)
-			shiftAmount := attempt - 1
-			delay := baseDelay * time.Duration(1<<shiftAmount)
-			slog.Info("Retrying download", paramJobID, jobID, "attempt", attempt+1, "delay", delay)
-			if err := sleepWithContext(mc.ctx, delay); err != nil {
-				return fmt.Errorf("download cancelled during retry backoff: %w", err)
-			}
-		}
-
-		err := mc.downloadSourceVideoAttempt(jobID, outputPath, progressCallback)
-		if err == nil {
-			return nil
-		}
-
-		slog.Error("Download attempt failed", paramJobID, jobID, "attempt", attempt+1, "error", err)
-		if attempt == maxRetries-1 {
-			return fmt.Errorf("failed to download video after %d attempts: %w", maxRetries, err)
-		}
-	}
-
-	return errors.New("unexpected error: failed to download video after retries")
-}
-
-// UploadConvertedVideoWithProgress uploads the converted video file to the master with progress tracking
-func (mc *MasterClient) UploadConvertedVideoWithProgress(jobID, filePath string, progressCallback ProgressCallback) error {
-	// Retry logic with exponential backoff
-	maxRetries := 3
-	baseDelay := 2 * time.Second
-
-	for attempt := range make([]struct{}, maxRetries) {
-		if attempt > 0 {
-			// Safe bit shift with bounded attempt value (0-2 range)
-			shiftAmount := attempt - 1
-			delay := baseDelay * time.Duration(1<<shiftAmount)
-			slog.Info("Retrying upload", paramJobID, jobID, "attempt", attempt+1, "delay", delay)
-			if err := sleepWithContext(mc.ctx, delay); err != nil {
-				return fmt.Errorf("upload cancelled during retry backoff: %w", err)
-			}
-		}
-
-		err := mc.uploadConvertedVideoAttempt(jobID, filePath, progressCallback, nil)
-		if err == nil {
-			return nil
-		}
-
-		slog.Error("Upload attempt failed", paramJobID, jobID, "attempt", attempt+1, "error", err)
-		if attempt == maxRetries-1 {
-			return fmt.Errorf("failed to upload video after %d attempts: %w", maxRetries, err)
-		}
-	}
-
-	return errors.New("unexpected error: failed to upload video after retries")
-}
-
 // addAuthHeader adds the Authorization header to a request if API key is set
 func (mc *MasterClient) addAuthHeader(req *http.Request) {
 	if cred := mc.credential(); cred != "" {
@@ -824,7 +730,7 @@ func (mc *MasterClient) downloadSourceVideoAttempt(jobID, outputPath string, pro
 	if err := utils.ValidateSecureTransport(mc.baseURL, mc.hasCredential()); err != nil {
 		return err
 	}
-	requestURL, err := utils.BuildURL(mc.baseURL, "/api/worker/download-video", url.Values{paramJobID: []string{jobID}})
+	requestURL, err := utils.BuildURL(mc.baseURL, "/api/worker/download-video", url.Values{paramJobID: {jobID}, paramWorkerID: {mc.workerID}})
 	if err != nil {
 		return fmt.Errorf("failed to build download URL: %w", err)
 	}
@@ -932,10 +838,7 @@ func (mc *MasterClient) downloadSourceVideoAttempt(jobID, outputPath string, pro
 	}()
 
 	// Create reader with optional bandwidth throttling and progress tracking
-	var reader io.Reader = resp.Body
-	if mc.bandwidthLimit > 0 {
-		reader = NewThrottledReader(reader, mc.bandwidthLimit)
-	}
+	reader := mc.throttle(resp.Body)
 	if progressCallback != nil {
 		// Wrap with progress reader
 		// ProgressReader tracks remaining bytes (resp.ContentLength)
@@ -976,8 +879,8 @@ func (mc *MasterClient) downloadSourceVideoAttempt(jobID, outputPath string, pro
 	return nil
 }
 
-// writeUploadMetadata adds the job's source metadata as a JSON form field.
-func writeUploadMetadata(writer *multipart.Writer, job *models.Job) error {
+// uploadMetadata encodes the job's source metadata for the master.
+func uploadMetadata(job *models.Job) ([]byte, error) {
 	payload, err := json.Marshal(map[string]any{
 		"source_duration":    job.SourceDuration,
 		"source_width":       job.SourceWidth,
@@ -988,7 +891,16 @@ func writeUploadMetadata(writer *multipart.Writer, job *models.Job) error {
 		"source_file_size":   job.SourceFileSize,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to encode job metadata: %w", err)
+		return nil, fmt.Errorf("failed to encode job metadata: %w", err)
+	}
+	return payload, nil
+}
+
+// writeUploadMetadata adds the job's source metadata as a JSON form field.
+func writeUploadMetadata(writer *multipart.Writer, job *models.Job) error {
+	payload, err := uploadMetadata(job)
+	if err != nil {
+		return err
 	}
 	if err := writer.WriteField("metadata", string(payload)); err != nil {
 		return fmt.Errorf("failed to write job metadata: %w", err)
@@ -1015,10 +927,7 @@ func (mc *MasterClient) writeUploadBody(
 	}
 
 	// Wrap file reader with throttling and progress tracking
-	reader := file
-	if mc.bandwidthLimit > 0 {
-		reader = NewThrottledReader(reader, mc.bandwidthLimit)
-	}
+	reader := mc.throttle(file)
 	if progressCallback != nil {
 		reader = NewProgressReader(reader, fileSize, progressCallback)
 	}
@@ -1077,7 +986,7 @@ func (mc *MasterClient) uploadConvertedVideoAttempt(jobID, filePath string, prog
 	}()
 
 	// Create HTTP request
-	requestURL, err := utils.BuildURL(mc.baseURL, "/api/worker/upload-video", url.Values{paramJobID: []string{jobID}})
+	requestURL, err := utils.BuildURL(mc.baseURL, "/api/worker/upload-video", url.Values{paramJobID: {jobID}, paramWorkerID: {mc.workerID}})
 	if err != nil {
 		return fmt.Errorf("failed to build upload URL: %w", err)
 	}

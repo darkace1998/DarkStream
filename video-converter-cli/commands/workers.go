@@ -96,7 +96,7 @@ func runDisplayWorkers(masterURL string, activeOnly bool, format string) error {
 	case formatter.FormatJSON:
 		_ = out.PrintJSON(result)
 	case formatter.FormatCSV:
-		headers, rows := workersToTable(result)
+		headers, rows := workersToCSV(result)
 		_ = out.PrintCSV(headers, rows)
 	default:
 		printWorkersTable(result)
@@ -112,18 +112,19 @@ func watchWorkers(masterURL string, activeOnly bool, format string) {
 	defer ticker.Stop()
 
 	// Display immediately
-	displayWorkers(masterURL, activeOnly, format)
+	_ = runDisplayWorkers(masterURL, activeOnly, format)
 
+	// An error is already reported; the master may be back at the next refresh.
 	for range ticker.C {
 		// Clear screen (ANSI escape code)
 		_, _ = os.Stdout.WriteString("\033[2J\033[H")
 		slog.Info(fmt.Sprintf("👁️  Worker Status (updated: %s)", time.Now().Format("15:04:05")))
 		slog.Info("")
-		displayWorkers(masterURL, activeOnly, format)
+		_ = runDisplayWorkers(masterURL, activeOnly, format)
 	}
 }
 
-func workersToTable(result map[string]any) ([]string, [][]string) {
+func workersToCSV(result map[string]any) ([]string, [][]string) {
 	headers := []string{"ID", "Hostname", colStatus, "Active Jobs", "GPU", "CPU%", "Mem%", "Last Heartbeat"}
 
 	workers, ok := result["workers"].([]any)
@@ -153,10 +154,6 @@ func workersToTable(result map[string]any) ([]string, [][]string) {
 		cpuUsage := fmt.Sprintf("%.1f", getFloatValue(worker, "cpu_usage"))
 		memUsage := fmt.Sprintf("%.1f", getFloatValue(worker, "memory_usage"))
 		timestamp := getStringValue(worker, "timestamp")
-		t, err := time.Parse(time.RFC3339, timestamp)
-		if err == nil {
-			timestamp = t.Format("15:04:05")
-		}
 
 		rows = append(rows, []string{id, hostname, status, activeJobs, gpu, cpuUsage, memUsage, timestamp})
 	}

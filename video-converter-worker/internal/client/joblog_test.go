@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/darkace1998/video-converter-common/models"
 )
 
 // ReportJobLog must POST the tail as JSON to /api/worker/job-log (a multi-line
@@ -17,6 +19,7 @@ import (
 const (
 	testFormFieldVideo = "video"
 	testCodecH264      = "h264"
+	testWorkerID       = "worker-1"
 )
 
 func TestReportJobLogSendsTailInBody(t *testing.T) {
@@ -36,7 +39,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	mc.SetToken("worker-token-1")
 
 	tail := "line1\nline2\nerror: boom\n"
@@ -49,7 +52,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 	if gotBody["log_tail"] != tail {
 		t.Errorf("log_tail = %q, want the multi-line tail intact", gotBody["log_tail"])
 	}
-	if gotBody["job_id"] != "job-9" || gotBody["worker_id"] != "worker-1" {
+	if gotBody["job_id"] != "job-9" || gotBody["worker_id"] != testWorkerID {
 		t.Errorf("payload ids wrong: %+v", gotBody)
 	}
 	if gotAuth != "Bearer worker-token-1" {
@@ -70,7 +73,7 @@ func TestReportJobLogSendsTailInBody(t *testing.T) {
 		http.Error(w, "no", http.StatusForbidden)
 	}))
 	defer srv2.Close()
-	mc2 := New(srv2.URL, "worker-1", false)
+	mc2 := New(srv2.URL, testWorkerID, false)
 	if err := mc2.ReportJobLog("job-9", "x"); err == nil {
 		t.Error("expected error for 403 response")
 	}
@@ -86,7 +89,7 @@ func TestReportJobFailedSendsLogTail(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	mc := New(srv.URL, "worker-1", false)
+	mc := New(srv.URL, testWorkerID, false)
 	if err := mc.ReportJobFailed("job-5", "ffmpeg exploded", "tail\nlines"); err != nil {
 		t.Fatalf("ReportJobFailed: %v", err)
 	}
@@ -102,22 +105,20 @@ func TestReportJobFailedSendsLogTail(t *testing.T) {
 // (preferred over the API key), and refetches after InvalidateCache.
 func TestConfigFetcherCachesAndPrefersWorkerToken(t *testing.T) {
 	var calls int32
-	var lastAuth string
+	var lastAuth, lastURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
-		lastAuth = r.Header.Get("Authorization")
+		lastAuth, lastURL = r.Header.Get("Authorization"), r.URL.String()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			testFormFieldVideo: map[string]string{"resolution": "1920x1080", "codec": testCodecH264, "bitrate": "5M", "preset": "fast", "hw_accel": "auto"},
-			"audio":            map[string]string{"codec": "aac", "bitrate": "128k"},
-			"output":           map[string]string{"format": "mp4"},
-		})
+		_ = json.NewEncoder(w).Encode(models.RemoteWorkerConfig{Conversion: models.ConversionSettings{
+			TargetResolution: "1920x1080", Codec: testCodecH264, HWAccel: "auto",
+		}})
 	}))
 	defer srv.Close()
 
 	cf := NewConfigFetcherWithOptions(srv.URL, time.Hour, 1, time.Millisecond)
 	cf.SetAPIKey("master-key")
-	cf.SetToken("worker-token-1")
+	cf.SetToken(testWorkerID, "worker-token-1")
 
 	cfg, err := cf.FetchConfig()
 	if err != nil {
@@ -128,6 +129,10 @@ func TestConfigFetcherCachesAndPrefersWorkerToken(t *testing.T) {
 	}
 	if lastAuth != "Bearer worker-token-1" {
 		t.Errorf("Authorization = %q, want the per-worker token preferred over the API key", lastAuth)
+	}
+	// The master refuses worker tokens on /api/config.
+	if lastURL != "/api/worker/config?worker_id=worker-1" {
+		t.Errorf("requested %q", lastURL)
 	}
 
 	// Second call within the refresh interval is served from cache.

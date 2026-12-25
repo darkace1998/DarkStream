@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a worker pointed at the in-container master — the worker registers itself via heartbeat,
   so one container scans `/mnt/storage/videos` and processes jobs end to end. Arguments are
   still exec'd directly (`docker run <img> ./video-converter-cli --help`). `DARKSTREAM_API_KEY`
-  is injected into the worker config automatically; `DARKSTREAM_WORKER_ID` sets the worker id.
+  is used by both; `DARKSTREAM_WORKER_ID` sets the worker id.
   A matching `all-in-one` service was added to `docker-compose.yml`, and the master DB now
   lives on the `/app/db` volume in this image.
 - **Master Web UI**: scan-location form now has a "Replace source file after conversion"
@@ -44,8 +44,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locations table shows a Replace column.
 - **Common**: `TestNewHashSHA256MatchesStdlib` proves the accelerated SHA-256 produces
   byte-identical digests to `crypto/sha256`, plus a throughput benchmark.
+- **CLI/Master**: `validate --local` and `/api/validate-config` share one validator (the
+  `configcheck` package in common) and check against the real configuration structure.
 
 ### Changed
+- **Worker**: videos are fitted into `target_resolution` and keep their aspect ratio. They
+  used to be stretched to exactly that size, which distorted portrait and 4:3 videos.
+- **Master**: `GET /api/jobs` without a status lists cancelled and completed jobs too, and
+  `limit` applies to the whole list instead of to each status.
+- **Master**: `POST /api/job/priority` requires a priority (a missing one silently meant 0),
+  and pausing or resuming an unknown worker returns 404.
+- **Master**: `heartbeat_interval` is limited to 60s, since the master treats workers as
+  offline soon after, and avi with Opus is rejected because FFmpeg cannot write it.
+- **Master**: sources that share a stem (`clip.avi`, `clip.mov`) get separate outputs
+  (`clip.avi.mp4`, `clip.mov.mp4`) instead of overwriting each other.
+- **Worker**: `bandwidth_limit` applies to all transfers of a worker together, not to each
+  one, and presets are translated to `-cpu-used` for VP9/AV1, which ignore `-preset`.
+- **Docker**: the `all-in-one` compose service only starts on request
+  (`docker compose up all-in-one`); it clashed with the `master` service.
+- **Kubernetes**: separate `darkstream-master` and `darkstream-worker` images; workers use the
+  API key from the Secret, trust the master's certificate and need no media mount.
 - **Master**: `hash_algo` now defaults to `sha1` for new scan locations — SHA-1 has no
   hardware instruction set, but its software implementation is already ~2.5x faster than
   the SHA-256 fallback on CPUs without SHA-NI, which is the common case on NAS/ARM
@@ -110,6 +128,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `innerHTML`, so actor names or details containing HTML cannot inject markup.
 - **Common**: `BuildURL` redacts credentials in URLs earlier, so `user:pass@` no
   longer survives into logged or error output.
+- **Security (Master)**: `/api/config`, `/api/stats` and the job cancel endpoints require the
+  API key like all others; worker tokens can no longer change worker settings or pause and
+  resume workers; the login page shows no paths or job data; webhook URLs are redacted in logs.
+- **Security (Common)**: path validation rejects empty base directories.
+- **Master**: an upload is published only if the job still belongs to the uploading worker, and
+  never replaces an unrelated video. A cancelled or reassigned job answers with 409.
+- **Master**: default output paths of submitted jobs come from the matching scan location.
+- **Master**: sources changed after queuing are converted with a fresh checksum, and completed
+  jobs run again when their source changes; upper-case extensions are accepted; a file is no
+  longer its own duplicate; missed fsnotify events trigger a rescan.
+- **Master**: missing config sections use defaults instead of zero values; older databases are
+  upgraded; pruning compares timestamps correctly across time zones; request handlers stop
+  before the database closes.
+- **Master**: saving an API key without TLS is rejected, since the master would not start again.
+- **Web UI**: the live stream reconnects, and saving keeps settings the form does not show.
+- **Worker**: jobs cancelled by the master are dropped instead of reported as failed, failures
+  are reported even during shutdown, and chunked uploads stop after a refused chunk.
+- **Worker**: `hw_accel` wins over `use_vulkan`; VAAPI and Vulkan encoders receive GPU frames;
+  empty conversion settings use FFmpeg's defaults; workers with a token can fetch their config.
+- **CLI**: cancelled jobs are shown, CSV output is complete, `--watch` survives errors, `job`
+  exits non-zero for an unknown job, and signals reach the master/worker process it runs.
+- **Docker**: the all-in-one image works with an API key and TLS, stops the worker before the
+  master, and exits when either process dies; health checks work over HTTPS and with
+  `DARKSTREAM_SERVER_PORT`; GPU containers get the `video` and `graphics` driver capabilities
+  that NVENC and Vulkan need.
+- **Kubernetes**: the ServiceMonitor scrapes over HTTPS, the documented certificate names the
+  Service, and workers no longer present a token bound to a different worker id.
+- **CI**: failing Go tests fail the build; their exit code was lost in a pipe.
 
 
 ## [0.7.0] - 2026-11-17

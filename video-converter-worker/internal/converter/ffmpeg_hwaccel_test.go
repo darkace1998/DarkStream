@@ -49,7 +49,7 @@ func TestResolveHWAccelMapping(t *testing.T) {
 }
 
 func TestResolveHWAccelAutoDetectsOnce(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == osWindows {
 		t.Skip("shell script stub requires a POSIX shell")
 	}
 	// Fake ffmpeg that reports only vulkan support.
@@ -84,7 +84,7 @@ func TestResolveHWAccelAutoDetectsOnce(t *testing.T) {
 }
 
 func TestDetectHWAccelParsesOutput(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == osWindows {
 		t.Skip("shell script stub requires a POSIX shell")
 	}
 	dir := t.TempDir()
@@ -109,7 +109,7 @@ func TestGetVideoCodecPassesHardwareEncodersThrough(t *testing.T) {
 	fc := testConverter("ffmpeg")
 	log := slog.Default()
 
-	hw := []string{"h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi", "h264_amf", "hevc_videotoolbox"}
+	hw := []string{testNVENC, "hevc_nvenc", "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi", "h264_amf", "hevc_videotoolbox"}
 	for _, codec := range hw {
 		if got := fc.getVideoCodecWithLogger(codec, false, log); got != codec {
 			t.Errorf("hardware encoder %q must pass through unchanged, got %q", codec, got)
@@ -124,7 +124,7 @@ func TestGetVideoCodecPassesHardwareEncodersThrough(t *testing.T) {
 
 func TestSoftwareCodecFor(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"h264_nvenc", constants.CodecH264},
+		{testNVENC, constants.CodecH264},
 		{"hevc_qsv", constants.CodecH265},
 		{"h264_vaapi", constants.CodecH264},
 		{"H264_NVENC", constants.CodecH264},

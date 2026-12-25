@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 
+	"github.com/darkace1998/video-converter-common/configcheck"
 	"github.com/darkace1998/video-converter-common/utils"
 )
 
@@ -56,7 +57,7 @@ func runValidate(args []string) error {
 
 	if *local {
 		// Local validation
-		errors := validateConfigLocally(*configType, configData)
+		errors := configcheck.Validate(*configType, configData)
 		printValidationResult(*configPath, *configType, errors)
 		if len(errors) > 0 {
 			return errCommandFailed
@@ -124,56 +125,6 @@ func runValidate(args []string) error {
 		return errCommandFailed
 	}
 	return nil
-}
-
-func validateConfigLocally(configType string, content []byte) []string {
-	var errors []string
-
-	if len(content) == 0 {
-		return []string{"Empty configuration file"}
-	}
-
-	// Basic YAML structure check - look for required keys
-	switch configType {
-	case "master":
-		requiredKeys := []string{"server:", "scanner:", "database:"}
-		for _, key := range requiredKeys {
-			if !bytes.Contains(content, []byte(key)) {
-				errors = append(errors, fmt.Sprintf("Missing required section: %s", key))
-			}
-		}
-		// Check for port
-		if !bytes.Contains(content, []byte("port:")) {
-			errors = append(errors, "Missing server port configuration")
-		}
-		// Check for root_path
-		if !bytes.Contains(content, []byte("root_path:")) {
-			errors = append(errors, "Missing scanner root_path configuration")
-		}
-
-	case "worker":
-		requiredKeys := []string{"worker:", "storage:", "ffmpeg:"}
-		for _, key := range requiredKeys {
-			if !bytes.Contains(content, []byte(key)) {
-				errors = append(errors, fmt.Sprintf("Missing required section: %s", key))
-			}
-		}
-		// Check for master_url
-		if !bytes.Contains(content, []byte("master_url:")) {
-			errors = append(errors, "Missing worker master_url configuration")
-		}
-		// Check for worker id
-		if !bytes.Contains(content, []byte("id:")) {
-			errors = append(errors, "Missing worker id configuration")
-		}
-	}
-
-	// Warn if logging section is missing
-	if !bytes.Contains(content, []byte("logging:")) {
-		slog.Warn("No logging section found in configuration")
-	}
-
-	return errors
 }
 
 func printValidationResult(path, configType string, errors []string) {

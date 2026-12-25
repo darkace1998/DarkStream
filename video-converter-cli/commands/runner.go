@@ -6,8 +6,10 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // runBinaryCommand is a shared helper to find and run a binary with a config file.
@@ -42,10 +44,34 @@ func runBinaryCommand(cmdName, binaryName string, args []string) {
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 
-	err = cmd.Run()
+	err = runForwardingSignals(cmd)
 	if err != nil {
 		slog.Error(fmt.Sprintf("%s process failed", cmdName), "error", err)
 		os.Exit(1)
+	}
+}
+
+// runForwardingSignals runs cmd and stays alive until it has shut down.
+// Otherwise a signal would end only the CLI and leave the service running
+// without a parent. On Ctrl+C the terminal signals the service as well; a
+// repeated signal does no harm.
+func runForwardingSignals(cmd *exec.Cmd) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case sig := <-signals:
+			_ = cmd.Process.Signal(sig)
+		case err := <-done:
+			return err
+		}
 	}
 }
 

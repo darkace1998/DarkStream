@@ -62,11 +62,23 @@ func isSSEPath(path string) bool {
 	return path == "/api/stats/stream" || path == "/api/job/progress/stream"
 }
 
+// isWorkerAdminPath reports whether the path manages workers rather than
+// serving them. These need the same credential as every other admin endpoint: a
+// worker token must not be able to change or resume its own worker.
+func isWorkerAdminPath(path string) bool {
+	switch path {
+	case "/api/worker/settings", "/api/worker/pause", "/api/worker/resume":
+		return true
+	default:
+		return false
+	}
+}
+
 // authenticateAPICall authenticates an API request and returns the actor.
 // Accepted credentials: master API key (any route), per-worker token
-// (/api/worker/* only), short-lived stream token (SSE endpoints only).
+// (worker-facing /api/worker/* routes only), short-lived stream token (SSE endpoints only).
 func (s *Server) authenticateAPICall(r *http.Request) (string, bool) {
-	workerPath := strings.HasPrefix(r.URL.Path, "/api/worker/")
+	workerPath := strings.HasPrefix(r.URL.Path, "/api/worker/") && !isWorkerAdminPath(r.URL.Path)
 	// With no master API key configured, worker routes still enforce
 	// per-worker tokens when worker_tokens are set; everything else stays
 	// anonymous (the master logs a startup warning for that case).

@@ -182,12 +182,11 @@ On SSE routes only (`/api/stats/stream`, `/api/job/progress/stream`), `?api_key=
 and a short-lived `?token=` (from `POST /api/stream-token`) are also accepted —
 the query-parameter fallback exists only because EventSource cannot set headers.
 Per-worker tokens (`server.worker_tokens`) are accepted only on `/api/worker/*`
-and are bound to the worker_id. 429 responses are JSON with a `Retry-After` header.
+and are bound to the worker_id; `/api/worker/settings`, `/api/worker/pause` and
+`/api/worker/resume` administer workers and need the master key. 429 responses are JSON with a `Retry-After` header.
 
 Worker API endpoints require authentication using a Bearer token in the `Authorization` header, corresponding to the `api_key` configured in `config.yaml`. Example:
 `Authorization: Bearer <api_key>`
-
-Alternatively, the API accepts the API key via an `api_key` URL query parameter (e.g., `?api_key=<api_key>`) as a fallback. This is specifically to support connections like `EventSource` (SSE) that cannot send custom HTTP headers.
 
 CLI and dashboard endpoints also rely on API key authentication, and rate-limiting is applied to protect the service. For the CLI, you must set the `DARKSTREAM_API_KEY` environment variable when connecting to a master server that requires authentication. The `video-converter-cli` uses the `newMasterRequest` function to automatically inject the `DARKSTREAM_API_KEY` into the `Authorization` header, eliminating the need for manual header injection in CLI commands.
 
@@ -243,7 +242,8 @@ Reports that a job has failed to convert.
 ```
 
 ### `POST /api/worker/heartbeat`
-Sends a worker heartbeat with system metrics.
+Sends a worker heartbeat with system metrics. Send one at least every 60 seconds;
+the master treats silent workers as offline.
 
 **Body (JSON):**
 ```json
@@ -265,12 +265,20 @@ Downloads the source video file for a job.
 
 **Query Parameters:**
 - `job_id` (string, required): The job ID to download the source video for.
+- `worker_id` (string, optional): The worker processing the job. Required with a worker token.
+
+Returns `409 Conflict` when the job is no longer assigned to that worker.
 
 ### `POST /api/worker/upload-video`
 Uploads the converted video file. Requires `multipart/form-data`.
 
 **Query Parameters:**
 - `job_id` (string, required): The job ID to upload the converted video for.
+- `worker_id` (string, optional): The worker processing the job. Required with a worker token.
+
+A successful upload also completes the job. Returns `409 Conflict` when the job
+is no longer assigned to that worker, or was cancelled or reassigned while the
+upload was running; existing files are then left untouched.
 
 The worker ships its per-job log tail separately via `POST /api/worker/job-log`
 (see below) — it deliberately does NOT travel in an HTTP header, because log
@@ -317,7 +325,10 @@ Parallel chunked upload of a converted video: `?job_id=&worker_id=&offset=&total
 with the raw chunk bytes as the body (single chunk capped at 256 MiB, `total_size`
 capped at 1 TiB). Overlap/gap is validated before any bytes are written; when the
 received byte count reaches `total_size` the `.part` file is finalized (SHA-256),
-renamed into place and the job is marked completed. The worker client sends 4 chunks
+renamed into place and the job is marked completed. `output_ext` (optional) is the
+container extension of the file, e.g. `.mkv`; the optional `X-Darkstream-Job-Metadata`
+header carries the source metadata as JSON. Chunks belong to one processing attempt:
+`409 Conflict` means the job was cancelled or reassigned. The worker client sends 4 chunks
 in parallel with retries and falls back to `POST /api/worker/upload-video` on masters
 without this endpoint.
 
@@ -385,8 +396,8 @@ Returns detailed statistics, including active workers and system metrics.
 Lists jobs with filtering.
 
 **Query Parameters:**
-- `status` (string, optional): Filter by job status (e.g., `pending`, `processing`, `completed`, `failed`).
-- `limit` (integer, optional): Maximum number of jobs to return.
+- `status` (string, optional): Filter by job status (`pending`, `processing`, `completed`, `failed` or `cancelled`). Without it all jobs are returned, grouped by status: pending, processing, failed, cancelled, completed.
+- `limit` (integer, optional): Maximum number of jobs to return in total. Defaults to 100.
 
 *Note: This endpoint does not support an `offset` parameter for pagination.*
 
@@ -469,7 +480,7 @@ Updates the priority of a specific job.
 
 **Query Parameters:**
 - `job_id` (string, required): The job ID.
-- `priority` (integer, required): The new priority value (0-10).
+- `priority` (integer, required): The new priority value (0-10). Returns `400` if it is missing.
 
 **Body (JSON) [Alternative to Query Parameters]:**
 ```json
@@ -534,7 +545,7 @@ Creates or updates (upserts by `id`) a scan location. The location starts scanni
   "priority": 5
 }
 ```
-*Notes: `id` must be 1-64 chars of `[a-zA-Z0-9_-]`; `root_path` must be an existing directory; `engines` 1-64; `priority` 0-10 (omitted = 5, 0 = low); `scan_interval_sec` 0 = startup/watch events only; `hash_algo` `sha1` (default, fastest on most CPUs) or `sha256` (hardware-accelerated via SHA-NI/AVX-512/AVX2 where available; identical digests to standard SHA-256). Validation errors return `400` with a field-level `errors` array.*
+*Notes: `id` must be 1-64 chars of `[a-zA-Z0-9_-]`; `root_path` must be an existing directory; `output_base` is not needed with `replace_source`; `engines` 1-64; `priority` 0-10 (omitted = 5, 0 = low); `scan_interval_sec` 0 = startup/watch events only; `hash_algo` `sha1` (default, fastest on most CPUs) or `sha256` (hardware-accelerated via SHA-NI/AVX-512/AVX2 where available; identical digests to standard SHA-256). Validation errors return `400` with a field-level `errors` array.*
 
 ### `DELETE /api/scan-locations?id=<id>`
 Stops and removes a scan location. Its queued jobs stay in the database. The change is persisted to the config file.
@@ -561,7 +572,7 @@ Persists server settings to the config file. The running process is not reconfig
   "log_format": "json"
 }
 ```
-*Notes: `port` must be 1-65535; `tls_cert` and `tls_key` must be set together; `log_level` one of `debug`, `info`, `warn`, `error`; `log_format` one of `json`, `text`. **Merge semantics:** any field left empty/zero keeps its current value from the config file, so a partial payload cannot silently clear the API key or TLS paths. To clear a setting, edit the config file.*
+*Notes: `port` must be 1-65535; `tls_cert` and `tls_key` must be set together; `api_key` requires both, because the master refuses to start with a key over plain HTTP; `log_level` one of `debug`, `info`, `warn`, `error`; `log_format` one of `json`, `text`. **Merge semantics:** any field left empty/zero keeps its current value from the config file, so a partial payload cannot silently clear the API key or TLS paths. To clear a setting, edit the config file.*
 
 ### `GET /api/workers`
 Lists registered workers. By default all known workers are returned; `?active_only=true` restricts the list to recently-seen (active) ones.
@@ -570,13 +581,13 @@ Lists registered workers. By default all known workers are returned; `?active_on
 Pauses a specific worker, preventing it from fetching new jobs.
 
 **Query Parameters:**
-- `worker_id` (string, required): The ID of the worker to pause.
+- `worker_id` (string, required): The ID of the worker to pause. Returns `404` for an unknown worker.
 
 ### `POST /api/worker/resume`
 Resumes a paused worker, allowing it to fetch new jobs again.
 
 **Query Parameters:**
-- `worker_id` (string, required): The ID of the worker to resume.
+- `worker_id` (string, required): The ID of the worker to resume. Returns `404` for an unknown worker.
 
 ### `DELETE /api/worker`
 Removes a specific worker and its configuration from the system.
@@ -594,7 +605,7 @@ Updates the runtime (active) configuration dynamically.
 Accepts a JSON payload with the `ActiveConfig` shape — `video` (`resolution`, `codec`, `bitrate`, `preset`, `hw_accel`), `audio` (`codec`, `bitrate`), `output` (`format`), `worker` (concurrency, timeouts, `use_vulkan`, …), plus `updated_at`/`version`. Server-level settings (`server`, `scanner`, `database`, `logging`, `notifications`) are managed separately via `/api/server-settings`. Validation errors come back as `{ "errors": [{ "field", "message" }] }` with 400.
 
 ### `POST /api/validate-config`
-Validates a configuration payload without applying it.
+Validates a configuration payload without applying it. `video-converter-cli validate --local` applies the same rules without a master.
 
 ---
 

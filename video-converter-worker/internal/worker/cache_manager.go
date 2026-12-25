@@ -127,6 +127,7 @@ func (cm *CacheManager) Cleanup() error {
 	now := time.Now()
 
 	var remainingEntries []CacheEntry
+	emptied := make(map[string]bool) // directories that lost a file
 
 	// First pass: remove old files based on age
 	if cm.maxAge > 0 {
@@ -139,6 +140,7 @@ func (cm *CacheManager) Cleanup() error {
 					remainingEntries = append(remainingEntries, entry)
 					continue
 				}
+				emptied[filepath.Dir(entry.Path)] = true
 				removedCount++
 				removedSize += entry.Size
 				totalSize -= entry.Size
@@ -168,12 +170,15 @@ func (cm *CacheManager) Cleanup() error {
 				slog.Warn("Failed to remove cache file for size limit", "path", entry.Path, "error", removeErr)
 				continue
 			}
+			emptied[filepath.Dir(entry.Path)] = true
 			totalSize -= entry.Size
 			removedCount++
 			removedSize += entry.Size
 			slog.Debug("Removed cache file for size limit", "path", entry.Path, "size", entry.Size)
 		}
 	}
+
+	cm.removeEmptyDirs(emptied)
 
 	// Subtract only what this cleanup removed rather than overwriting with the
 	// pre-scan total. The scan at the top of Cleanup runs without the lock, so an
@@ -195,6 +200,16 @@ func (cm *CacheManager) Cleanup() error {
 	}
 
 	return nil
+}
+
+// removeEmptyDirs removes the directories left behind by crashed jobs; os.Remove
+// keeps the ones that still have content.
+func (cm *CacheManager) removeEmptyDirs(dirs map[string]bool) {
+	for dir := range dirs {
+		if dir != filepath.Clean(cm.cachePath) && !cm.isProtected(dir) {
+			_ = os.Remove(dir)
+		}
+	}
 }
 
 // AddFile records a new file being added to the cache

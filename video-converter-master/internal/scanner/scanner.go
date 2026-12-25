@@ -4,6 +4,7 @@ package scanner
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
 	"github.com/darkace1998/video-converter-common/utils"
 )
@@ -155,6 +157,81 @@ func (s *Scanner) Stats() ScanStats {
 // ProcessFile validates a single file and creates a Job if it matches criteria.
 // Returns nil, nil if the file is skipped (e.g., wrong extension, too large).
 func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
+	if !s.isVideo(fullPath) {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(filepath.Dir(fullPath))
+	if err != nil {
+		slog.Warn("Failed to list directory", "path", filepath.Dir(fullPath), "error", err)
+		return nil, fmt.Errorf("failed to list directory: %w", err)
+	}
+	return s.processFile(fullPath, s.sharedStems(entries)[stemOf(fullPath)])
+}
+
+// OutputPathFor returns where the output of the source at fullPath is stored.
+func (s *Scanner) OutputPathFor(fullPath string) (string, error) {
+	entries, err := os.ReadDir(filepath.Dir(fullPath))
+	if err != nil {
+		return "", fmt.Errorf("failed to list directory: %w", err)
+	}
+	return s.outputPath(fullPath, s.sharedStems(entries)[stemOf(fullPath)], s.GetOptions())
+}
+
+// outputPath derives the output path of a source: the source itself when it is
+// to be replaced, otherwise its place in the output directory.
+func (s *Scanner) outputPath(fullPath string, sharedStem bool, opts ScanOptions) (string, error) {
+	if opts.ReplaceSource {
+		return fullPath, nil
+	}
+	relPath, err := filepath.Rel(s.RootPath, fullPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to compute relative path: %w", err)
+	}
+	if !sharedStem {
+		relPath = strings.TrimSuffix(relPath, filepath.Ext(relPath))
+	}
+	return filepath.Join(s.OutputBase, relPath+extMP4), nil
+}
+
+// isVideo reports whether path has one of the configured video extensions.
+func (s *Scanner) isVideo(path string) bool {
+	return s.VideoExtensions[strings.ToLower(filepath.Ext(path))]
+}
+
+// stemOf returns the file name of path without its extension.
+func stemOf(path string) string {
+	name := filepath.Base(path)
+	return strings.TrimSuffix(name, filepath.Ext(name))
+}
+
+// sharedStems returns the names (without extension) that several videos of one
+// directory have in common, e.g. "a" for a.avi and a.mkv. Their outputs would
+// otherwise all be called a.mp4 and overwrite each other.
+func (s *Scanner) sharedStems(entries []os.DirEntry) map[string]bool {
+	// With the output in the source tree itself, a source's converted file is
+	// its sibling, so equal names are expected there.
+	if filepath.Clean(s.OutputBase) == filepath.Clean(s.RootPath) {
+		return nil
+	}
+	seen := make(map[string]bool)
+	shared := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.IsDir() || !s.isVideo(entry.Name()) {
+			continue
+		}
+		stem := stemOf(entry.Name())
+		if seen[stem] {
+			shared[stem] = true
+		}
+		seen[stem] = true
+	}
+	return shared
+}
+
+// processFile is ProcessFile with the directory lookup already done.
+// sharedStem tells that another video in the same directory only differs in its
+// extension, in which case the output keeps the complete source name.
+func (s *Scanner) processFile(fullPath string, sharedStem bool) (*models.Job, error) {
 	s.mu.RLock()
 	opts := s.Options
 	s.mu.RUnlock()
@@ -169,8 +246,7 @@ func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
 	}
 
 	// Check file extension
-	ext := strings.ToLower(filepath.Ext(baseName))
-	if !s.VideoExtensions[ext] {
+	if !s.isVideo(baseName) {
 		return nil, nil
 	}
 
@@ -201,24 +277,16 @@ func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
 		return nil, nil
 	}
 
-	sourceChecksum, sourceAlgo, skip := s.checksumUnlessHandled(fullPath, fileInfo, opts)
+	sourceChecksum, sourceAlgo, skip := s.checksumUnlessHandled(fullPath, fileInfo, opts, sharedStem)
 	if skip {
 		return nil, nil
 	}
 
 	// Generate output path
-	var outputPath string
-	if opts.ReplaceSource {
-		// Replace source file with output (same location)
-		outputPath = fullPath
-	} else {
-		// Place in output directory maintaining structure
-		relPath, relErr := filepath.Rel(s.RootPath, fullPath)
-		if relErr != nil {
-			slog.Warn("Failed to compute relative path", "root", s.RootPath, "path", fullPath, "error", relErr)
-			return nil, relErr
-		}
-		outputPath = filepath.Join(s.OutputBase, strings.TrimSuffix(relPath, ext)+".mp4")
+	outputPath, err := s.outputPath(fullPath, sharedStem, opts)
+	if err != nil {
+		slog.Warn("Failed to compute relative path", "root", s.RootPath, "path", fullPath, "error", err)
+		return nil, err
 	}
 
 	// Validate paths before creating job
@@ -239,18 +307,18 @@ func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
 
 	priority := opts.Priority
 	if priority < 0 {
-		priority = 5 // Default priority (normal) when the scanner has none set
+		priority = constants.JobPriorityNormal // the scanner has none set
 	}
 
 	job := &models.Job{
 		ID:                 generateJobID(fullPath),
 		SourcePath:         fullPath,
 		OutputPath:         outputPath,
-		Status:             "pending",
+		Status:             constants.JobStatusPending,
 		Priority:           priority,
 		CreatedAt:          time.Now(),
 		RetryCount:         0,
-		MaxRetries:         3,
+		MaxRetries:         constants.DefaultMaxRetries,
 		SourceChecksum:     sourceChecksum,
 		SourceChecksumAlgo: sourceAlgo,
 	}
@@ -263,11 +331,11 @@ func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
 // returns skip=true when the file is already converted, is itself the product
 // of a conversion, or is a duplicate; otherwise it returns the file's checksum
 // (empty if it could not be computed) and the algorithm used to produce it.
-func (s *Scanner) checksumUnlessHandled(fullPath string, fileInfo os.FileInfo, opts ScanOptions) (checksum, algo string, skip bool) {
+func (s *Scanner) checksumUnlessHandled(fullPath string, fileInfo os.FileInfo, opts ScanOptions, sharedStem bool) (checksum, algo string, skip bool) {
 	// Skip sources that already have an up-to-date converted file. Without this,
 	// pruning finished jobs (or losing the database) makes the next scan queue
 	// every already-converted video again.
-	if !opts.ReplaceSource && s.hasCurrentOutput(fullPath, fileInfo) {
+	if !opts.ReplaceSource && s.hasCurrentOutput(fullPath, fileInfo, sharedStem) {
 		slog.Debug("Skipping file (already converted)", "path", fullPath)
 		s.bump(func(st *ScanStats) { st.SkippedOutput++ })
 		return "", "", true
@@ -350,21 +418,28 @@ func (s *Scanner) dedupAndFinish(fullPath, checksum, algo string, opts ScanOptio
 
 // hasCurrentOutput reports whether a converted file for the source already
 // exists in the output directory and is at least as new as the source. Any of
-// the supported output containers counts, since the format is configurable.
-func (s *Scanner) hasCurrentOutput(fullPath string, sourceInfo os.FileInfo) bool {
+// the supported output containers counts, since the format is configurable. An
+// output named after the complete source name ("a.mkv.mp4") always counts; one
+// named after the stem only when no other video shares that stem.
+func (s *Scanner) hasCurrentOutput(fullPath string, sourceInfo os.FileInfo, sharedStem bool) bool {
 	relPath, err := filepath.Rel(s.RootPath, fullPath)
 	if err != nil || s.OutputBase == "" {
 		return false
 	}
-	base := filepath.Join(s.OutputBase, strings.TrimSuffix(relPath, filepath.Ext(relPath)))
-	for _, outExt := range convertedExtensions {
-		candidate := base + outExt
-		if candidate == fullPath {
-			continue
-		}
-		info, statErr := os.Stat(candidate)
-		if statErr == nil && !info.IsDir() && info.Size() > 0 && !info.ModTime().Before(sourceInfo.ModTime()) {
-			return true
+	bases := []string{filepath.Join(s.OutputBase, relPath)}
+	if !sharedStem {
+		bases = []string{filepath.Join(s.OutputBase, strings.TrimSuffix(relPath, filepath.Ext(relPath))), bases[0]}
+	}
+	for _, base := range bases {
+		for _, outExt := range convertedExtensions {
+			candidate := base + outExt
+			if candidate == fullPath {
+				continue
+			}
+			info, statErr := os.Stat(candidate)
+			if statErr == nil && !info.IsDir() && info.Size() > 0 && !info.ModTime().Before(sourceInfo.ModTime()) {
+				return true
+			}
 		}
 	}
 	return false
@@ -416,7 +491,7 @@ func isStrictlyWithin(base, path string) bool {
 // consulting the optional external checker.
 func (s *Scanner) isDuplicate(fullPath, fileHash string, opts ScanOptions) bool {
 	s.mu.Lock()
-	if originalPath, exists := s.seenHashes[fileHash]; exists {
+	if originalPath, exists := s.seenHashes[fileHash]; exists && originalPath != fullPath {
 		s.mu.Unlock()
 		slog.Info("Duplicate file detected in current scan",
 			"path", fullPath,

@@ -95,7 +95,7 @@ func runDisplayJobs(masterURL, status string, limit int, format string) error {
 	case formatter.FormatJSON:
 		_ = out.PrintJSON(result)
 	case formatter.FormatCSV:
-		headers, rows := jobsToTable(result)
+		headers, rows := jobsToCSV(result)
 		_ = out.PrintCSV(headers, rows)
 	default:
 		printJobsTable(result, status)
@@ -119,18 +119,20 @@ func watchJobs(masterURL, status string, limit int, format string) {
 	defer ticker.Stop()
 
 	// Display immediately
-	displayJobs(masterURL, status, limit, format)
+	_ = runDisplayJobs(masterURL, status, limit, format)
 
+	// An error is already reported; the master may be back at the next refresh.
 	for range ticker.C {
 		// Clear screen (ANSI escape code)
 		_, _ = os.Stdout.WriteString("\033[2J\033[H")
 		slog.Info(fmt.Sprintf("👁️  Job Status (updated: %s)", time.Now().Format("15:04:05")))
 		slog.Info("")
-		displayJobs(masterURL, status, limit, format)
+		_ = runDisplayJobs(masterURL, status, limit, format)
 	}
 }
 
-func jobsToTable(result map[string]any) ([]string, [][]string) {
+// jobsToCSV returns complete values: CSV output is meant for scripts.
+func jobsToCSV(result map[string]any) ([]string, [][]string) {
 	headers := []string{"ID", colStatus, colSource, "Worker", "Retries", "Created", "Error"}
 
 	jobs, ok := result["jobs"].([]any)
@@ -147,28 +149,15 @@ func jobsToTable(result map[string]any) ([]string, [][]string) {
 		}
 
 		id := getStringValue(job, "id")
-		if len(id) > 12 {
-			id = id[:12] + "..."
-		}
 		status := getStringValue(job, "status")
 		sourcePath := getStringValue(job, "source_path")
-		if len(sourcePath) > 30 {
-			sourcePath = "..." + sourcePath[len(sourcePath)-27:]
-		}
 		workerID := getStringValue(job, "worker_id")
 		if workerID == "" {
 			workerID = "-"
 		}
 		retries := fmt.Sprintf("%d/%d", getIntValue(job, "retry_count"), getIntValue(job, "max_retries"))
 		createdAt := getStringValue(job, "created_at")
-		t, err := time.Parse(time.RFC3339, createdAt)
-		if err == nil {
-			createdAt = t.Format("01-02 15:04")
-		}
 		errorMsg := getStringValue(job, "error_message")
-		if len(errorMsg) > 20 {
-			errorMsg = errorMsg[:17] + "..."
-		}
 
 		rows = append(rows, []string{id, status, sourcePath, workerID, retries, createdAt, errorMsg})
 	}
@@ -176,7 +165,6 @@ func jobsToTable(result map[string]any) ([]string, [][]string) {
 	return headers, rows
 }
 
-//nolint:gocognit,cyclop // Table formatting with multiple job status types is inherently complex
 func printJobsTable(result map[string]any, filterStatus string) {
 	jobs, ok := result["jobs"].([]any)
 	if !ok || len(jobs) == 0 {
@@ -207,8 +195,7 @@ func printJobsTable(result map[string]any, filterStatus string) {
 		statusGroups[status] = append(statusGroups[status], job)
 	}
 
-	// Print in order: processing, pending, failed, completed
-	order := []string{statusProcessing, statusPending, statusFailed, statusCompleted}
+	order := []string{statusProcessing, statusPending, statusFailed, statusCancelled, statusCompleted}
 	for _, status := range order {
 		jobList, exists := statusGroups[status]
 		if !exists || len(jobList) == 0 {
@@ -224,14 +211,8 @@ func printJobsTable(result map[string]any, filterStatus string) {
 				break
 			}
 
-			id := getStringValue(job, "id")
-			if len(id) > 16 {
-				id = id[:16] + "..."
-			}
-			sourcePath := getStringValue(job, "source_path")
-			if len(sourcePath) > 40 {
-				sourcePath = "..." + sourcePath[len(sourcePath)-37:]
-			}
+			id := truncate(getStringValue(job, "id"), 19, false)
+			sourcePath := truncate(getStringValue(job, "source_path"), 40, true)
 			workerID := getStringValue(job, "worker_id")
 			errorMsg := getStringValue(job, "error_message")
 
@@ -242,10 +223,7 @@ func printJobsTable(result map[string]any, filterStatus string) {
 
 			switch {
 			case status == statusFailed && errorMsg != "":
-				if len(errorMsg) > 40 {
-					errorMsg = errorMsg[:40] + "..."
-				}
-				slog.Info(fmt.Sprintf("  %s %s: %s", prefix, id, errorMsg))
+				slog.Info(fmt.Sprintf("  %s %s: %s", prefix, id, truncate(errorMsg, 43, false)))
 			case status == statusProcessing && workerID != "":
 				slog.Info(fmt.Sprintf("  %s %s (worker: %s)", prefix, id, workerID))
 			default:

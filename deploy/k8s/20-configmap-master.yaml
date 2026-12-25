@@ -1,6 +1,6 @@
 # Master configuration. Mounted at /etc/darkstream/config.yaml.
-# server.api_key is injected from the Secret via env (DARKSTREAM_SERVER_API_KEY)
-# in the Deployment; worker_tokens below must match the worker Secret tokens.
+# server.api_key is injected from the Secret via env (DARKSTREAM_API_KEY) in the
+# Deployment.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,9 +11,10 @@ data:
     server:
       host: "0.0.0.0"
       port: 8080
-      # api_key is set via the DARKSTREAM_SERVER_API_KEY env var (Secret).
-      worker_tokens:
-        worker-1: "REPLACE_WITH_WORKER_TOKEN_1"
+      # api_key is set via the DARKSTREAM_API_KEY env var (Secret).
+      # worker_tokens (worker id -> token) gives single workers a credential of
+      # their own. A token is bound to one worker id, so it does not fit the
+      # DaemonSet, whose workers are named after their nodes.
     logging:
       level: "info"
       format: "json"
@@ -31,7 +32,7 @@ data:
         - id: "media-movies"
           name: "Movies"
           root_path: "/media/movies"
-          output_base: "/media/converted"
+          output_base: "/media/converted/movies"
           engines: 4
           hash_algo: "sha256"        # sha256 or sha1 (faster, less CPU)
           hash_mode: "full"          # full = hash files; skip = trust size+mtime, never read file contents
@@ -44,7 +45,7 @@ data:
         - id: "media-tv"
           name: "TV Shows"
           root_path: "/media/tv"
-          output_base: "/media/converted"
+          output_base: "/media/converted/tv"
           engines: 8
           hash_algo: "sha1"
           hash_mode: "full"

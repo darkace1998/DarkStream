@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,6 +70,15 @@ func GetRelativePath(basePath, targetPath string) (string, error) {
 //   - The cleaned absolute path if valid
 //   - An error if the path is invalid or attempts traversal
 func ValidatePathWithinBase(basePath, targetPath string) (string, error) {
+	// An empty base would silently resolve to the current working directory and
+	// allow everything below it.
+	if basePath == "" {
+		return "", errors.New("base path is empty")
+	}
+	if strings.Contains(targetPath, "\x00") {
+		return "", errors.New("path contains null byte")
+	}
+
 	// Convert both paths to absolute paths
 	absBase, err := filepath.Abs(basePath)
 	if err != nil {
@@ -90,15 +100,16 @@ func ValidatePathWithinBase(basePath, targetPath string) (string, error) {
 	absTarget = filepath.Clean(absTarget)
 
 	// Resolve symlinks so a link inside the base directory cannot point
-	// outside it. The target itself may not exist yet (uploads), so fall back
-	// to resolving its parent directory.
-	if resolved, err := filepath.EvalSymlinks(absBase); err == nil {
-		absBase = resolved
+	// outside it. Neither path has to exist completely yet (uploads create
+	// missing output directories), so the longest existing part is resolved
+	// and the remaining components are appended unchanged.
+	absBase, err = resolveExistingPrefix(absBase)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve base path: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(absTarget); err == nil {
-		absTarget = resolved
-	} else if resolved, err := filepath.EvalSymlinks(filepath.Dir(absTarget)); err == nil {
-		absTarget = filepath.Join(resolved, filepath.Base(absTarget))
+	absTarget, err = resolveExistingPrefix(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve path: %w", err)
 	}
 
 	// Early detection: Check for explicit ".." components in the original input
@@ -125,12 +136,32 @@ func ValidatePathWithinBase(basePath, targetPath string) (string, error) {
 		return "", fmt.Errorf("path traversal detected: %s attempts to escape %s", targetPath, basePath)
 	}
 
-	// Additional check: ensure the path doesn't contain null bytes (security)
-	if strings.Contains(absTarget, "\x00") {
-		return "", fmt.Errorf("path contains null byte")
-	}
-
 	return absTarget, nil
+}
+
+// resolveExistingPrefix resolves symlinks in the longest existing prefix of an
+// absolute, cleaned path and re-appends the components that do not exist yet.
+// A symlink that cannot be resolved (dangling or looping) is an error, because
+// writing through it would land at a location that was never validated.
+func resolveExistingPrefix(path string) (string, error) {
+	missing := ""
+	for current := path; ; {
+		_, statErr := os.Lstat(current)
+		if statErr == nil {
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				return "", fmt.Errorf("failed to resolve symlinks: %w", err)
+			}
+			return filepath.Join(resolved, missing), nil
+		}
+
+		parent := filepath.Dir(current)
+		if parent == current {
+			return path, nil
+		}
+		missing = filepath.Join(filepath.Base(current), missing)
+		current = parent
+	}
 }
 
 // ValidatePathInAllowedDirs validates that a path is within one of the allowed base directories.

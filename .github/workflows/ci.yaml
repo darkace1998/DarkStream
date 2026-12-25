@@ -9,7 +9,12 @@ on:
     branches: [ main, master ]
   schedule:
     # Run tests weekly on Sundays at 00:00 UTC
-    - cron: '0 0 1-7 * 0'
+    - cron: '0 0 * * 0'
+
+# "shell: bash" enables pipefail; without it "go test ... | tee" hides failures.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:

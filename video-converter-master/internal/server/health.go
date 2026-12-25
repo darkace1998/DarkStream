@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/darkace1998/video-converter-common/constants"
 )
 
 // HealthzLive handles the liveness probe endpoint (/healthz)
@@ -129,7 +131,7 @@ func (s *Server) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 	// Check workers
 	workerStatus := HealthStatus{Status: statusHealthy}
-	activeWorkers, err := s.db.GetActiveWorkers(120) // 2 minute threshold
+	activeWorkers, err := s.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 	if err != nil {
 		workerStatus.Status = statusUnhealthy
 		workerStatus.Message = err.Error()
@@ -151,7 +153,11 @@ func (s *Server) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 	// Check for stale jobs (jobs stuck in processing)
 	staleJobStatus := HealthStatus{Status: statusHealthy}
-	staleJobs, err := s.db.GetStaleProcessingJobs(7200) // Jobs processing > 2 hours
+	staleAfter := s.masterCfg.Monitoring.JobTimeout
+	if staleAfter <= 0 {
+		staleAfter = constants.DefaultJobTimeout
+	}
+	staleJobs, err := s.db.GetStaleProcessingJobs(int(staleAfter.Seconds()))
 	if err != nil {
 		staleJobStatus.Status = statusDegraded
 		staleJobStatus.Message = err.Error()

@@ -874,7 +874,7 @@ For detailed information on configuration options, see the [Configuration Guide]
 server:
   port: 8080
   host: 0.0.0.0
-  api_key: ""         # Optional: Require workers to authenticate with this key
+  api_key: ""         # Optional: Require workers to authenticate with this key (needs TLS)
   tls_cert: ""        # Optional: Path to TLS certificate file (enables HTTPS)
   tls_key: ""         # Optional: Path to TLS private key file
 

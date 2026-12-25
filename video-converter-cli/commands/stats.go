@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/darkace1998/video-converter-cli/commands/formatter"
@@ -109,7 +112,7 @@ func fetchDetailedWorkerStats(masterURL string) map[string]any {
 	workerURL, err := utils.BuildURL(masterURL, "/api/workers", nil)
 	if err != nil {
 		slog.Warn("Failed to build detailed worker stats URL", "error", err)
-		workerURL = ""
+		return nil
 	}
 	workerReq, err := newMasterRequest(http.MethodGet, workerURL, nil, "")
 	if err != nil {
@@ -144,8 +147,8 @@ func statsToCSV(stats map[string]any) ([]string, [][]string) {
 
 	// Job statistics
 	if jobs, ok := stats["jobs"].(map[string]any); ok {
-		for status, count := range jobs {
-			rows = append(rows, []string{fmt.Sprintf("jobs_%s", status), fmt.Sprintf("%v", count)})
+		for _, status := range slices.Sorted(maps.Keys(jobs)) {
+			rows = append(rows, []string{"jobs_" + status, strconv.Itoa(getIntValue(jobs, status))})
 		}
 	}
 
