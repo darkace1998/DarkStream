@@ -154,4 +154,3 @@ func TestRequestScanDuringRunningScan(t *testing.T) {
 		return err == nil && n == 1
 	}, 5*time.Second, 20*time.Millisecond)
 }
-

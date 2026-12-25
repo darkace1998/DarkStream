@@ -185,6 +185,11 @@ func validateServerSettings(req ServerSettingsRequest) *config.ValidationErrors 
 	if (req.TLSCert == "") != (req.TLSKey == "") {
 		errs = append(errs, config.ValidationError{Field: "server.tls", Message: "tls_cert and tls_key must be set together"})
 	}
+	// The master refuses to start in this state, and there would be no UI left
+	// to correct it.
+	if req.APIKey != "" && req.TLSCert == "" && req.TLSKey == "" {
+		errs = append(errs, config.ValidationError{Field: "server.api_key", Message: "requires tls_cert and tls_key: the master does not start with an API key over plain HTTP"})
+	}
 	if req.DatabasePath == "" {
 		errs = append(errs, config.ValidationError{Field: "database.path", Message: "must not be empty"})
 	}

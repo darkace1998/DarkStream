@@ -86,22 +86,7 @@ func validateConfigContent(configType string, content []byte) []string {
 			return errors
 		}
 
-		// Validate required fields
-		if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
-			errors = append(errors, "Invalid server port (must be 1-65535)")
-		}
-		if cfg.Scanner.RootPath == "" {
-			errors = append(errors, "Scanner root_path is required")
-		}
-		if len(cfg.Scanner.VideoExtensions) == 0 {
-			errors = append(errors, "At least one video extension is required")
-		}
-		if cfg.Scanner.OutputBase == "" {
-			errors = append(errors, "Scanner output_base is required")
-		}
-		if cfg.Database.Path == "" {
-			errors = append(errors, "Database path is required")
-		}
+		errors = append(errors, validateMasterContent(&cfg)...)
 
 	case "worker":
 		var cfg models.WorkerConfig
@@ -126,6 +111,43 @@ func validateConfigContent(configType string, content []byte) []string {
 	}
 
 	return errors
+}
+
+// validateMasterContent checks a master config the way the master would use it:
+// everything that has a default may be left out (0/empty).
+func validateMasterContent(cfg *models.MasterConfig) []string {
+	var problems []string
+	if cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
+		problems = append(problems, "Invalid server port (must be 1-65535)")
+	}
+	if (cfg.Server.TLSCert == "") != (cfg.Server.TLSKey == "") {
+		problems = append(problems, "server.tls_cert and server.tls_key must be set together")
+	} else if cfg.Server.APIKey != "" && cfg.Server.TLSCert == "" {
+		problems = append(problems, "server.api_key requires tls_cert and tls_key")
+	}
+	if cfg.Scanner.Locations == nil {
+		if cfg.Scanner.RootPath == "" {
+			problems = append(problems, "Scanner root_path or locations is required")
+		}
+		if cfg.Scanner.OutputBase == "" && !cfg.Scanner.ReplaceSource {
+			problems = append(problems, "Scanner output_base is required")
+		}
+	}
+	seen := make(map[string]bool)
+	for i := range cfg.Scanner.Locations {
+		loc := &cfg.Scanner.Locations[i]
+		if loc.ID == "" || seen[loc.ID] {
+			problems = append(problems, fmt.Sprintf("Scanner location %d needs a unique id", i+1))
+		}
+		seen[loc.ID] = true
+		if loc.RootPath == "" {
+			problems = append(problems, fmt.Sprintf("Scanner location %q: root_path is required", loc.ID))
+		}
+		if loc.OutputBase == "" && !loc.ReplaceSource {
+			problems = append(problems, fmt.Sprintf("Scanner location %q: output_base is required", loc.ID))
+		}
+	}
+	return problems
 }
 
 // handleConfig routes GET/POST requests to appropriate config handlers
@@ -161,6 +183,7 @@ func (s *Server) HandleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditRequest(r, "admin.backup")
+	extendTransferDeadline(w)
 
 	backupDir := s.masterCfg.Database.BackupDir
 	if backupDir == "" {

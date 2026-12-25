@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/darkace1998/video-converter-common/constants"
 	"github.com/darkace1998/video-converter-common/models"
 	"github.com/darkace1998/video-converter-master/internal/config"
 	"github.com/darkace1998/video-converter-master/internal/db"
@@ -182,30 +183,20 @@ func (c *Coordinator) Start() error {
 		serverErrChan <- c.server.Start()
 	}()
 
-	go func() {
-		<-sigChan
+	// Wait for a shutdown signal, or for the HTTP server to exit on its own
+	var err error
+	select {
+	case <-sigChan:
 		slog.Info("Received shutdown signal, stopping monitoring goroutines and HTTP server")
 		c.cancel()
-
-		// Attempt graceful shutdown of HTTP server
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		err := c.server.Shutdown(shutdownCtx)
-		if err != nil {
-			slog.Error("HTTP server shutdown error", "err", err)
+		c.shutdownServer()
+		err = <-serverErrChan
+	case err = <-serverErrChan:
+		if !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("HTTP server exited unexpectedly", "error", err)
 		}
-	}()
-
-	// Wait for HTTP server to exit
-	err := <-serverErrChan
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("HTTP server exited unexpectedly", "error", err)
 		c.cancel()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if shutdownErr := c.server.Shutdown(shutdownCtx); shutdownErr != nil {
-			slog.Error("HTTP server shutdown error", "err", shutdownErr)
-		}
+		c.shutdownServer()
 	}
 
 	// Wait for monitoring goroutines to stop before closing database
@@ -232,6 +223,16 @@ func (c *Coordinator) Start() error {
 	return err
 }
 
+// shutdownServer stops the HTTP server and waits until its request handlers
+// are done, as they still use the database.
+func (c *Coordinator) shutdownServer() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.server.Shutdown(ctx); err != nil {
+		slog.Error("HTTP server shutdown error", "error", err)
+	}
+}
+
 // monitorWorkerHealth periodically checks worker health
 //
 //nolint:gocognit,cyclop // Worker health monitoring with stale job recovery is inherently complex
@@ -246,8 +247,6 @@ func (c *Coordinator) monitorWorkerHealth() {
 
 	ticker := time.NewTicker(healthCheckInterval)
 	defer ticker.Stop()
-
-	const heartbeatThreshold = 120 // 2 minutes in seconds
 
 	// Workers already reported as offline, so the warning and the database
 	// update happen once per outage instead of on every tick forever.
@@ -269,7 +268,7 @@ func (c *Coordinator) monitorWorkerHealth() {
 			}
 
 			// Get active workers (heartbeat within threshold)
-			activeWorkers, err := c.db.GetActiveWorkers(heartbeatThreshold)
+			activeWorkers, err := c.db.GetActiveWorkers(constants.WorkerOfflineSeconds)
 			if err != nil {
 				slog.Error("Failed to get active workers", "error", err)
 				continue
@@ -324,12 +323,13 @@ func (c *Coordinator) monitorWorkerHealth() {
 				for _, job := range jobs {
 					// Reset job to pending without incrementing retry count
 					// since worker failure is not job's fault
-					updated, err := c.db.ResetJobToPending(job.ID, false, "processing", workerID, job.StartedAt)
+					updated, err := c.db.ResetJobToPending(job.ID, false, constants.JobStatusProcessing, workerID, job.StartedAt)
 					switch {
 					case err != nil:
 						slog.Error("Failed to reset job from offline worker",
 							"job_id", job.ID, "worker_id", workerID, "error", err)
 					case updated:
+						c.server.CleanupChunkUpload(job.ID)
 						slog.Info("Reassigned job from offline worker",
 							"job_id", job.ID, "worker_id", workerID)
 					default:
@@ -342,8 +342,8 @@ func (c *Coordinator) monitorWorkerHealth() {
 			// Check for stale jobs (stuck in processing for too long)
 			// Use configured timeout or default to 2 hours (7200 seconds)
 			jobTimeout := c.config.Monitoring.JobTimeout
-			if jobTimeout == 0 {
-				jobTimeout = 2 * time.Hour
+			if jobTimeout <= 0 {
+				jobTimeout = constants.DefaultJobTimeout
 			}
 			jobTimeoutSeconds := int(jobTimeout.Seconds())
 
@@ -373,9 +373,10 @@ func (c *Coordinator) monitorWorkerHealth() {
 						slog.Error("Failed to mark stale job as failed",
 							"job_id", job.ID, "error", err)
 					case updated:
+						c.server.CleanupChunkUpload(job.ID)
 						// Notify webhook if configured
 						if updatedJob, fetchErr := c.db.GetJobByID(job.ID); fetchErr == nil {
-							c.notifier.Notify("failed", updatedJob)
+							c.notifier.Notify(constants.JobStatusFailed, updatedJob)
 						}
 
 						slog.Info("Marked stale job as permanently failed",
@@ -388,12 +389,13 @@ func (c *Coordinator) monitorWorkerHealth() {
 					}
 				} else {
 					// Reset job to pending with retry count increment
-					updated, err := c.db.ResetJobToPending(job.ID, true, "processing", job.WorkerID, job.StartedAt)
+					updated, err := c.db.ResetJobToPending(job.ID, true, constants.JobStatusProcessing, job.WorkerID, job.StartedAt)
 					switch {
 					case err != nil:
 						slog.Error("Failed to reset stale job",
 							"job_id", job.ID, "error", err)
 					case updated:
+						c.server.CleanupChunkUpload(job.ID)
 						c.server.RecordJobRetry("monitor")
 						slog.Info("Reset stale job to pending for retry",
 							"job_id", job.ID,
@@ -461,7 +463,7 @@ func (c *Coordinator) monitorFailedJobs() {
 				}
 
 				// Reset job to pending with incremented retry count
-				updated, err := c.db.ResetJobToPending(job.ID, true, "failed", "", job.StartedAt)
+				updated, err := c.db.ResetJobToPending(job.ID, true, constants.JobStatusFailed, "", job.StartedAt)
 				if err != nil {
 					slog.Error("Failed to reset job for retry",
 						"job_id", job.ID, "error", err)

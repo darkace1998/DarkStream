@@ -68,11 +68,10 @@ func (rl *rateLimiter) allow(ip string, maxTokens int, refillRate time.Duration)
 	tokensToAdd := int(elapsed / refillRate)
 
 	if tokensToAdd > 0 {
-		state.tokens += tokensToAdd
-		if state.tokens > maxTokens {
-			state.tokens = maxTokens
-		}
-		state.lastRefill = now
+		state.tokens = min(state.tokens+tokensToAdd, maxTokens)
+		// Keep the remainder: dropping it would make a client that sends
+		// requests at a steady pace get fewer than the promised rate.
+		state.lastRefill = state.lastRefill.Add(time.Duration(tokensToAdd) * refillRate)
 	}
 
 	// Check if request allowed
@@ -267,6 +266,11 @@ func (w *metricsResponseWriter) Write(p []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the connection's deadlines.
+func (w *metricsResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *metricsResponseWriter) Flush() {

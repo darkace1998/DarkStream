@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/darkace1998/video-converter-common/models"
 	"github.com/darkace1998/video-converter-common/utils"
 	"github.com/darkace1998/video-converter-master/internal/db"
+	"github.com/darkace1998/video-converter-master/internal/scanner"
 )
 
 // JobProgress handles job progress updates from workers
@@ -184,6 +184,8 @@ func (s *Server) StreamJobProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	extendTransferDeadline(w)
+
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -297,11 +299,11 @@ func (s *Server) StreamJobProgress(w http.ResponseWriter, r *http.Request) {
 
 // RetryFailedJobs handles retrying failed jobs via CLI
 func (s *Server) RetryFailedJobs(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "jobs.retry-all")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "jobs.retry-all")
 
 	// Get limit parameter (default 100)
 	limitStr := r.URL.Query().Get("limit")
@@ -419,11 +421,11 @@ func (s *Server) ListJobs(w http.ResponseWriter, r *http.Request) {
 
 // RetryJob handles retrying a specific failed job
 func (s *Server) RetryJob(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "job.retry")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "job.retry")
 
 	jobID := r.URL.Query().Get(fieldJobID)
 	if !validateJobID(jobID) {
@@ -464,11 +466,11 @@ func (s *Server) RetryJob(w http.ResponseWriter, r *http.Request) {
 
 // PauseQueue pauses job assignment to workers
 func (s *Server) PauseQueue(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "queue.pause")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "queue.pause")
 
 	s.queuePaused.Store(true)
 	slog.Info("Global job queue paused")
@@ -479,11 +481,11 @@ func (s *Server) PauseQueue(w http.ResponseWriter, r *http.Request) {
 
 // ResumeQueue resumes job assignment to workers
 func (s *Server) ResumeQueue(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "queue.resume")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "queue.resume")
 
 	s.queuePaused.Store(false)
 	slog.Info("Global job queue resumed")
@@ -494,15 +496,15 @@ func (s *Server) ResumeQueue(w http.ResponseWriter, r *http.Request) {
 
 // UpdateJobPriority handles updating a job's priority
 func (s *Server) UpdateJobPriority(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "job.priority")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "job.priority")
 
 	var req struct {
 		JobID    string `json:"job_id"`
-		Priority int    `json:"priority"`
+		Priority *int   `json:"priority"`
 	}
 
 	// Support both JSON body and query parameters for flexibility
@@ -526,7 +528,7 @@ func (s *Server) UpdateJobPriority(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Invalid priority parameter", http.StatusBadRequest)
 				return
 			}
-			req.Priority = parsedPriority
+			req.Priority = &parsedPriority
 		}
 	}
 
@@ -535,8 +537,15 @@ func (s *Server) UpdateJobPriority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Without this a request that forgot the priority would silently set 0 (low).
+	if req.Priority == nil {
+		http.Error(w, "Missing priority parameter", http.StatusBadRequest)
+		return
+	}
+	priority := *req.Priority
+
 	// Validate priority range (0-10)
-	if req.Priority < 0 || req.Priority > 10 {
+	if priority < 0 || priority > 10 {
 		http.Error(w, "Priority must be between 0 and 10", http.StatusBadRequest)
 		return
 	}
@@ -549,14 +558,14 @@ func (s *Server) UpdateJobPriority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = s.db.UpdateJobPriority(req.JobID, req.Priority)
+	err = s.db.UpdateJobPriority(req.JobID, priority)
 	if err != nil {
-		slog.Error("Failed to update job priority", fieldJobID, req.JobID, "priority", req.Priority, "error", err)
+		slog.Error("Failed to update job priority", fieldJobID, req.JobID, "priority", priority, "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
-	slog.Info("Updated job priority", fieldJobID, req.JobID, "priority", req.Priority)
+	slog.Info("Updated job priority", fieldJobID, req.JobID, "priority", priority)
 
 	w.Header().Set("Content-Type", contentTypeJSON)
 	response := map[string]string{
@@ -571,11 +580,11 @@ func (s *Server) UpdateJobPriority(w http.ResponseWriter, r *http.Request) {
 
 // RequeueJob handles requeuing a specific job, regardless of its current status
 func (s *Server) RequeueJob(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "job.requeue")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "job.requeue")
 	if !s.requireAPIKeyAuth(w, r) {
 		return
 	}
@@ -605,7 +614,7 @@ func (s *Server) RequeueJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Job state changed while requeuing", http.StatusConflict)
 		return
 	}
-	s.cleanupChunkUpload(job.ID)
+	s.CleanupChunkUpload(job.ID)
 
 	s.RecordJobRetry("ui_requeue")
 	slog.Info("Requeued specific job", fieldJobID, job.ID)
@@ -615,11 +624,11 @@ func (s *Server) RequeueJob(w http.ResponseWriter, r *http.Request) {
 
 // CancelJob handles cancelling a specific job
 func (s *Server) CancelJob(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "job.cancel")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "job.cancel")
 	if !s.requireAPIKeyAuth(w, r) {
 		return
 	}
@@ -658,7 +667,7 @@ func (s *Server) CancelJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Job state changed while cancelling", http.StatusConflict)
 		return
 	}
-	s.cleanupChunkUpload(job.ID)
+	s.CleanupChunkUpload(job.ID)
 
 	slog.Info("Job cancelled via CLI", fieldJobID, jobID, "previous_status", previousStatus)
 
@@ -677,11 +686,11 @@ func (s *Server) CancelJob(w http.ResponseWriter, r *http.Request) {
 
 // PruneJobs handles deleting jobs with specified status (completed, failed, cancelled, or all)
 func (s *Server) PruneJobs(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "jobs.prune")
 	if r.Method != http.MethodDelete {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "jobs.prune")
 
 	status := r.URL.Query().Get(fieldStatus)
 	if status != statusCompleted && status != statusFailed && status != statusCancelled && status != "all" {
@@ -713,11 +722,11 @@ func (s *Server) PruneJobs(w http.ResponseWriter, r *http.Request) {
 
 // CancelJobs handles batch cancellation of jobs by status
 func (s *Server) CancelJobs(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "jobs.cancel")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "jobs.cancel")
 	if !s.requireAPIKeyAuth(w, r) {
 		return
 	}
@@ -823,7 +832,7 @@ func (s *Server) cancelJobBatch(jobs []*models.Job, limit int) (cancelledCount, 
 			failedCount++
 			continue
 		}
-		s.cleanupChunkUpload(job.ID)
+		s.CleanupChunkUpload(job.ID)
 		cancelledCount++
 		cancelledIDs = append(cancelledIDs, job.ID)
 	}
@@ -833,11 +842,11 @@ func (s *Server) cancelJobBatch(jobs []*models.Job, limit int) (cancelledCount, 
 
 // HandleJob routes to the appropriate handler based on the HTTP method
 func (s *Server) HandleJob(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "job.submit")
 	switch r.Method {
 	case http.MethodGet:
 		s.getJob(w, r)
 	case http.MethodPost:
+		s.auditRequest(r, "job.submit")
 		s.submitJob(w, r)
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -891,14 +900,11 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 		}
 		outputPath = validatedOutput
 	} else {
-		// Use default output base
-		ext := filepath.Ext(validatedSource)
-		relPath, relErr := filepath.Rel(s.masterCfg.Scanner.RootPath, validatedSource)
-		if relErr != nil {
-			slog.Warn("Failed to compute relative path, using absolute base name", "path", validatedSource, "error", relErr)
-			outputPath = filepath.Join(s.masterCfg.Scanner.OutputBase, strings.TrimSuffix(filepath.Base(validatedSource), ext)+".mp4")
-		} else {
-			outputPath = filepath.Join(s.masterCfg.Scanner.OutputBase, strings.TrimSuffix(relPath, ext)+".mp4")
+		outputPath, err = s.defaultOutputPath(validatedSource)
+		if err != nil {
+			slog.Warn("No default output path for submitted job", "path", validatedSource, "error", err)
+			http.Error(w, "output_path is required: the source is not inside a scan location", http.StatusBadRequest)
+			return
 		}
 	}
 
@@ -934,6 +940,51 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(job); err != nil {
 		slog.Error("Failed to encode job response", "error", err)
 	}
+}
+
+// scanLocations returns the scan locations currently configured.
+func (s *Server) scanLocations() []models.ScanLocation {
+	if s.locMgr == nil {
+		return s.masterCfg.Scanner.Locations
+	}
+	statuses := s.locMgr.List()
+	locations := make([]models.ScanLocation, 0, len(statuses))
+	for i := range statuses {
+		locations = append(locations, statuses[i].ScanLocation)
+	}
+	return locations
+}
+
+// defaultOutputPath returns where the scanner would store the output of
+// sourcePath, using the innermost scan location that contains it.
+func (s *Server) defaultOutputPath(sourcePath string) (string, error) {
+	var best *models.ScanLocation
+	locations := s.scanLocations()
+	for i := range locations {
+		loc := &locations[i]
+		if _, err := utils.ValidatePathWithinBase(loc.RootPath, sourcePath); err != nil {
+			continue
+		}
+		if best == nil || len(loc.RootPath) > len(best.RootPath) {
+			best = loc
+		}
+	}
+	if best == nil {
+		return "", errors.New("source is outside every scan location")
+	}
+	sc := scanner.New(best.RootPath, best.VideoExtensions, best.OutputBase)
+	opts := sc.GetOptions()
+	opts.ReplaceSource = best.ReplaceSource
+	sc.SetOptions(opts)
+	outputPath, err := sc.OutputPathFor(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to derive output path: %w", err)
+	}
+	validated, err := utils.ValidatePathInAllowedDirs(s.getAllowedDirs(), outputPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid output path: %w", err)
+	}
+	return validated, nil
 }
 
 // getJob handles retrieving a single job by ID

@@ -96,6 +96,7 @@ type bucketState struct {
 type Server struct {
 	db            *db.Tracker
 	addr          string
+	serverMu      sync.Mutex // guards server, which Start sets and Shutdown reads
 	server        *http.Server
 	configMgr     *config.Manager
 	masterCfg     *models.MasterConfig // Master configuration for worker defaults
@@ -112,6 +113,10 @@ type Server struct {
 
 	chunkMu      sync.Mutex
 	chunkUploads map[string]*chunkUploadState // in-progress chunked uploads by job ID
+
+	// publishMu serialises moving uploads into place, so that two jobs cannot
+	// pick the same free output name.
+	publishMu sync.Mutex
 
 	// done is closed on Shutdown so long-lived SSE handlers return promptly
 	// instead of holding the graceful shutdown open until its deadline.
@@ -171,6 +176,8 @@ func New(tracker *db.Tracker, addr string, configMgr *config.Manager, cfg *model
 	for _, loc := range cfg.Scanner.Locations {
 		allowedDirs = append(allowedDirs, loc.RootPath, loc.OutputBase)
 	}
+	// output_base is optional (replace_source); an empty entry allows nothing.
+	allowedDirs = slices.DeleteFunc(allowedDirs, func(dir string) bool { return dir == "" })
 
 	workerTokens := make(map[string]string, len(cfg.Server.WorkerTokens))
 	maps.Copy(workerTokens, cfg.Server.WorkerTokens)
@@ -221,7 +228,7 @@ func (s *Server) Start() (err error) {
 	mux.Handle("/metrics", metrics.Handler())
 
 	// Configuration API - with correlation ID
-	mux.HandleFunc("/api/config", s.correlationMiddleware(s.rateLimitMiddleware(s.handleConfig)))
+	mux.HandleFunc("/api/config", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.handleConfig))))
 
 	// Worker API - with correlation ID, rate limiting and authentication
 	mux.HandleFunc("/api/worker/next-job", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.GetNextJob))))
@@ -234,12 +241,12 @@ func (s *Server) Start() (err error) {
 	mux.HandleFunc("/api/worker/job-progress", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.JobProgress))))
 	mux.HandleFunc("/api/worker/job-log", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.HandleJobLog))))
 	mux.HandleFunc("/api/worker/config", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.GetWorkerConfig))))
-	mux.HandleFunc("/api/worker/settings", s.correlationMiddleware(s.rateLimitMiddleware(s.HandleWorkerSettings))) // Per-worker settings management
+	mux.HandleFunc("/api/worker/settings", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.HandleWorkerSettings)))) // Per-worker settings management
 	mux.HandleFunc("/api/worker/pause", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.PauseWorker))))
 	mux.HandleFunc("/api/worker/resume", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.ResumeWorker))))
 	mux.HandleFunc("/api/worker", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.HandleWorkerAdmin))))
 	mux.HandleFunc("/api/status", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.GetStatus))))
-	mux.HandleFunc("/api/stats", s.correlationMiddleware(s.rateLimitMiddleware(s.GetStats)))
+	mux.HandleFunc("/api/stats", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.GetStats))))
 	mux.HandleFunc("/api/stats/stream", s.correlationMiddleware(s.authMiddleware(s.StreamStats))) // SSE endpoint (no rate limit)
 
 	// Progress tracking endpoints
@@ -255,8 +262,8 @@ func (s *Server) Start() (err error) {
 	mux.HandleFunc("/api/jobs", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.ListJobs))))
 	mux.HandleFunc("/api/job", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.HandleJob))))
 	mux.HandleFunc("/api/job/priority", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.UpdateJobPriority))))
-	mux.HandleFunc("/api/job/cancel", s.correlationMiddleware(s.rateLimitMiddleware(s.CancelJob)))
-	mux.HandleFunc("/api/jobs/cancel", s.correlationMiddleware(s.rateLimitMiddleware(s.CancelJobs)))
+	mux.HandleFunc("/api/job/cancel", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.CancelJob))))
+	mux.HandleFunc("/api/jobs/cancel", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.CancelJobs))))
 	mux.HandleFunc("/api/jobs/prune", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.PruneJobs))))
 	mux.HandleFunc("/api/workers", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.ListWorkers))))
 	mux.HandleFunc("/api/validate-config", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.ValidateConfig))))
@@ -269,16 +276,19 @@ func (s *Server) Start() (err error) {
 	mux.HandleFunc("/api/webhook-deliveries", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.HandleWebhookDeliveries))))
 	mux.HandleFunc("/api/worker/upload-chunk", s.correlationMiddleware(s.rateLimitMiddleware(s.authMiddleware(s.UploadChunk))))
 
-	go s.chunkUploadJanitor()
-
-	s.server = &http.Server{
+	server := &http.Server{
 		Addr:              s.addr,
 		Handler:           s.metricsMiddleware(mux),
 		ReadHeaderTimeout: 30 * time.Second,
-		ReadTimeout:       35 * time.Minute, // Extended for file downloads/uploads
-		WriteTimeout:      35 * time.Minute, // Extended for file downloads/uploads
-		IdleTimeout:       60 * time.Second,
+		// File transfers and event streams extend these themselves.
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  60 * time.Second,
 	}
+	if !s.registerServer(server) {
+		return http.ErrServerClosed // shut down before it was up
+	}
+	go s.chunkUploadJanitor()
 
 	slog.Info("HTTP server starting", "addr", s.addr, "metrics_endpoint", "/metrics", "health_endpoints", "/healthz, /readyz, /api/health")
 
@@ -296,7 +306,7 @@ func (s *Server) Start() (err error) {
 			return fmt.Errorf("TLS key file not accessible: %w", err)
 		}
 		slog.Info("TLS enabled", "cert", s.masterCfg.Server.TLSCert, "key", s.masterCfg.Server.TLSKey)
-		listenErr := s.server.ListenAndServeTLS(s.masterCfg.Server.TLSCert, s.masterCfg.Server.TLSKey)
+		listenErr := server.ListenAndServeTLS(s.masterCfg.Server.TLSCert, s.masterCfg.Server.TLSKey)
 		if listenErr != nil {
 			return fmt.Errorf("failed to start TLS server: %w", listenErr)
 		}
@@ -310,37 +320,56 @@ func (s *Server) Start() (err error) {
 			"has_key", s.masterCfg.Server.TLSKey != "")
 	}
 
-	listenErr := s.server.ListenAndServe()
+	listenErr := server.ListenAndServe()
 	if listenErr != nil {
 		return fmt.Errorf("failed to start server: %w", listenErr)
 	}
 	return nil
 }
 
-// Shutdown gracefully shuts down the HTTP server
+// registerServer makes server known to Shutdown. It returns false when the
+// server was already told to shut down.
+func (s *Server) registerServer(server *http.Server) bool {
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	s.server = server
+	return true
+}
+
+// Shutdown gracefully shuts down the HTTP server. When it returns, no request
+// handler that could finish in time is running any more.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.rateLimiter.stop()
 
 	// Tell streaming (SSE) handlers to finish; they never complete on their own.
+	s.serverMu.Lock()
 	s.doneOnce.Do(func() {
 		if s.done != nil {
 			close(s.done)
 		}
 	})
+	server := s.server
+	s.serverMu.Unlock()
 
-	// Drain in-flight webhook deliveries within the shutdown grace period.
+	var err error
+	if server != nil {
+		slog.Info("Shutting down HTTP server")
+		if err = server.Shutdown(ctx); err != nil {
+			err = fmt.Errorf("failed to shutdown server: %w", err)
+			// Cut off transfers that did not finish within the grace period.
+			_ = server.Close()
+		}
+	}
+
+	// Drain webhook deliveries last: requests that finished during the shutdown
+	// may still have queued one.
 	s.notifier.Shutdown(ctx)
-
-	if s.server == nil {
-		return nil
-	}
-
-	slog.Info("Shutting down HTTP server")
-	err := s.server.Shutdown(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to shutdown server: %w", err)
-	}
-	return nil
+	return err
 }
 
 // Bounds for how many jobs a single worker may hold at once.

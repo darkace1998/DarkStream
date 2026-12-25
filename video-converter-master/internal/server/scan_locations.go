@@ -168,7 +168,8 @@ func (s *Server) deleteScanLocation(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) scanLocationNow(w http.ResponseWriter, _ *http.Request, id string) {
+func (s *Server) scanLocationNow(w http.ResponseWriter, r *http.Request, id string) {
+	s.auditRequest(r, "scan-location.scan-now")
 	if err := s.locMgr.ScanNow(id); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -218,7 +219,7 @@ func (req *scanLocationRequest) toModel() (models.ScanLocation, *config.Validati
 	} else if info, statErr := os.Stat(loc.RootPath); statErr != nil || !info.IsDir() {
 		add("root_path", "must be an existing directory")
 	}
-	if loc.OutputBase == "" {
+	if loc.OutputBase == "" && !loc.ReplaceSource {
 		add("output_base", "is required")
 	}
 	if loc.Engines < 1 || loc.Engines > 64 {

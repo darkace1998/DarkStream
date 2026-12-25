@@ -302,7 +302,7 @@
                             </div>
                             <div class="form-group">
                                 <label for="wsHeartbeat">Heartbeat Interval (s)</label>
-                                <input type="number" id="wsHeartbeat" min="5" max="300" value="30" />
+                                <input type="number" id="wsHeartbeat" min="1" max="60" value="30" />
                             </div>
                             <div class="form-group">
                                 <label for="wsJobCheck">Job Check Interval (s)</label>
@@ -426,7 +426,7 @@
                             </div>
                             <div class="form-group">
                                 <label for="locOutput">Output Base Path</label>
-                                <input type="text" id="locOutput" placeholder="/mnt/storage/converted" required />
+                                <input type="text" id="locOutput" placeholder="/mnt/storage/converted (not needed when replacing the source)" />
                             </div>
                             <div class="form-group">
                                 <label for="locExtensions">Video Extensions (comma-separated, empty = default)</label>
@@ -512,7 +512,7 @@
                         <h2>Video Settings</h2>
                         <div class="form-group">
                             <label for="resolution">Resolution</label>
-                            <select id="resolution" name="resolution">
+                            <select id="resolution" name="resolution" data-value="{{.Config.Video.Resolution}}">
                                 <option value="1920x1080" {{if eq .Config.Video.Resolution "1920x1080"}}selected{{end}}>1920x1080 (1080p)</option>
                                 <option value="1280x720" {{if eq .Config.Video.Resolution "1280x720"}}selected{{end}}>1280x720 (720p)</option>
                                 <option value="854x480" {{if eq .Config.Video.Resolution "854x480"}}selected{{end}}>854x480 (480p)</option>
@@ -523,7 +523,7 @@
                         </div>
                         <div class="form-group">
                             <label for="codec">Video Codec</label>
-                            <select id="codec" name="codec">
+                            <select id="codec" name="codec" data-value="{{.Config.Video.Codec}}">
                                 <option value="h264" {{if eq .Config.Video.Codec "h264"}}selected{{end}}>H.264 (AVC)</option>
                                 <option value="h265" {{if eq .Config.Video.Codec "h265"}}selected{{end}}>H.265 (HEVC)</option>
                                 <option value="vp9" {{if eq .Config.Video.Codec "vp9"}}selected{{end}}>VP9</option>
@@ -536,7 +536,7 @@
                         </div>
                         <div class="form-group">
                             <label for="preset">Encoding Preset</label>
-                            <select id="preset" name="preset">
+                            <select id="preset" name="preset" data-value="{{.Config.Video.Preset}}">
                                 <option value="ultrafast" {{if eq .Config.Video.Preset "ultrafast"}}selected{{end}}>Ultrafast</option>
                                 <option value="superfast" {{if eq .Config.Video.Preset "superfast"}}selected{{end}}>Superfast</option>
                                 <option value="veryfast" {{if eq .Config.Video.Preset "veryfast"}}selected{{end}}>Veryfast</option>
@@ -550,7 +550,7 @@
                         </div>
                         <div class="form-group">
                             <label for="hwAccel">Hardware Acceleration (decode)</label>
-                            <select id="hwAccel" name="hwAccel">
+                            <select id="hwAccel" name="hwAccel" data-value="{{.Config.Video.HWAccel}}">
                                 <option value="" {{if eq .Config.Video.HWAccel ""}}selected{{end}}>Legacy (use_vulkan flag)</option>
                                 <option value="auto" {{if eq .Config.Video.HWAccel "auto"}}selected{{end}}>Auto-detect (recommended)</option>
                                 <option value="none" {{if eq .Config.Video.HWAccel "none"}}selected{{end}}>None (software)</option>
@@ -565,7 +565,7 @@
                         <h2>Audio &amp; Output</h2>
                         <div class="form-group">
                             <label for="audioCodec">Audio Codec</label>
-                            <select id="audioCodec" name="audioCodec">
+                            <select id="audioCodec" name="audioCodec" data-value="{{.Config.Audio.Codec}}">
                                 <option value="aac" {{if eq .Config.Audio.Codec "aac"}}selected{{end}}>AAC</option>
                                 <option value="mp3" {{if eq .Config.Audio.Codec "mp3"}}selected{{end}}>MP3</option>
                                 <option value="opus" {{if eq .Config.Audio.Codec "opus"}}selected{{end}}>Opus</option>
@@ -578,7 +578,7 @@
                         </div>
                         <div class="form-group">
                             <label for="format">Container Format</label>
-                            <select id="format" name="format">
+                            <select id="format" name="format" data-value="{{.Config.Output.Format}}">
                                 <option value="mp4" {{if eq .Config.Output.Format "mp4"}}selected{{end}}>MP4</option>
                                 <option value="mkv" {{if eq .Config.Output.Format "mkv"}}selected{{end}}>MKV</option>
                                 <option value="webm" {{if eq .Config.Output.Format "webm"}}selected{{end}}>WebM</option>
@@ -598,7 +598,7 @@
                         </div>
                         <div class="form-group">
                             <label for="heartbeatInterval">Heartbeat Interval (seconds)</label>
-                            <input type="number" id="heartbeatInterval" name="heartbeatInterval" value="{{.Config.Worker.HeartbeatInterval}}" min="5" max="300" />
+                            <input type="number" id="heartbeatInterval" name="heartbeatInterval" value="{{.Config.Worker.HeartbeatInterval}}" min="1" max="60" />
                         </div>
                         <div class="form-group">
                             <label for="jobCheckInterval">Job Check Interval (seconds)</label>
@@ -818,19 +818,13 @@
             return out;
         }
 
-        function escapeHtml(s) {
-            return String(s).replace(/[&<>"']/g, function(c) {
-                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-            });
-        }
-
         const auditLog = {
             reload: async function() {
                 const tbody = document.getElementById('auditBody');
                 try {
                     const resp = await authorizedFetch('/api/audit-log?limit=200');
                     const data = await resp.json();
-                    tbody.innerHTML = '';
+                    tbody.replaceChildren();
                     const entries = data.entries || [];
                     if (entries.length === 0) {
                         const tr = document.createElement('tr');
@@ -888,6 +882,35 @@
 
         loadApiKey();
 
+        // The configured value may have no option of its own (hardware codecs,
+        // custom resolutions, ...). Without one the browser shows the first
+        // option, and the next save would silently store that instead.
+        document.querySelectorAll('select[data-value]').forEach(function(select) {
+            const value = select.dataset.value;
+            const known = Array.from(select.options).some(function(option) { return option.value === value; });
+            if (!known) {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value || '(not set)';
+                select.appendChild(option);
+            }
+            select.value = value;
+        });
+
+        // Error text of a failed API call; most endpoints answer in plain text
+        async function errorText(resp) {
+            const text = await resp.text();
+            try {
+                const data = JSON.parse(text);
+                if (data.errors && data.errors.length) {
+                    return data.errors.map(function(e) { return e.field + ': ' + e.message; }).join('; ');
+                }
+                return data.error || text;
+            } catch (err) {
+                return text || resp.statusText;
+            }
+        }
+
         // Config form submission
         document.getElementById('configForm').addEventListener('submit', async function(e) {
             e.preventDefault();
@@ -936,9 +959,8 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(config)
                 });
-                const data = await resp.json();
                 status.className = resp.ok ? 'status status-success' : 'status status-error';
-                status.textContent = resp.ok ? 'Configuration saved!' : 'Error: ' + (data.error || 'Unknown error');
+                status.textContent = resp.ok ? 'Configuration saved!' : 'Error: ' + await errorText(resp);
             } catch (err) {
                 status.className = 'status status-error';
                 status.textContent = 'Network error: ' + err.message;
@@ -975,14 +997,12 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(settings)
                 });
-                const data = await resp.json();
                 status.className = resp.ok ? 'status status-success' : 'status status-error';
                 if (resp.ok) {
+                    const data = await resp.json();
                     status.textContent = data.message || 'Server settings saved to the config file. Restart the master to apply.';
-                } else if (data.errors && data.errors.length) {
-                    status.textContent = 'Error: ' + data.errors.map(function(e) { return e.field + ': ' + e.message; }).join('; ');
                 } else {
-                    status.textContent = 'Error: ' + (data.error || 'Unknown error');
+                    status.textContent = 'Error: ' + await errorText(resp);
                 }
             } catch (err) {
                 status.className = 'status status-error';
@@ -1001,6 +1021,7 @@
             const status = document.getElementById('locationStatus');
             btn.disabled = true;
 
+            const depthVal = parseInt(document.getElementById('locDepth').value, 10);
             const priorityVal = parseInt(document.getElementById('locPriority').value, 10);
             const extRaw = document.getElementById('locExtensions').value.trim();
             const extensions = extRaw === '' ? [] : extRaw.split(',').map(function(s) { return s.trim().toLowerCase(); }).filter(Boolean);
@@ -1016,7 +1037,7 @@
                 scan_interval_sec: parseInt(document.getElementById('locInterval').value, 10) || 0,
                 enable_watch: document.getElementById('locWatch').value === 'true',
                 priority: isNaN(priorityVal) ? 5 : priorityVal,
-                recursive_depth: parseInt(document.getElementById('locDepth').value, 10),
+                recursive_depth: isNaN(depthVal) ? -1 : depthVal,
                 detect_duplicates: document.getElementById('locDedup').value === 'true',
                 skip_hidden_files: true,
                 skip_hidden_dirs: true,
@@ -1031,15 +1052,13 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(loc)
                 });
-                const data = await resp.json();
                 status.className = resp.ok ? 'status status-success' : 'status status-error';
                 if (resp.ok) {
+                    const data = await resp.json();
                     status.textContent = data.message || 'Scan location saved.';
                     setTimeout(function() { location.reload(); }, 800);
-                } else if (data.errors && data.errors.length) {
-                    status.textContent = 'Error: ' + data.errors.map(function(e) { return e.field + ': ' + e.message; }).join('; ');
                 } else {
-                    status.textContent = 'Error: ' + (data.error || 'Unknown error');
+                    status.textContent = 'Error: ' + await errorText(resp);
                 }
             } catch (err) {
                 status.className = 'status status-error';
@@ -1191,29 +1210,38 @@
             }
         }
 
+        const apiKeyRequired = {{.APIKeyRequired}};
+        const streamRetryDelay = 5000;
+
+        function setLiveIndicator(text) {
+            document.getElementById('live-indicator').textContent = text;
+        }
+
         // Fetch a short-lived signed token for SSE streams, so the long-lived
         // API key never appears in the URL (it would leak into access logs).
-        let streamTokenPromise = null;
-        function getStreamToken() {
-            if (!streamTokenPromise) {
-                streamTokenPromise = authorizedFetch('/api/stream-token', { method: 'POST' })
-                    .then(function(resp) { return resp.ok ? resp.json() : null; })
-                    .then(function(data) { return data ? data.token : null; })
-                    .catch(function() { streamTokenPromise = null; return null; });
+        async function getStreamToken() {
+            const resp = await authorizedFetch('/api/stream-token', { method: 'POST' });
+            if (!resp.ok) {
+                throw new Error('stream token request failed with status ' + resp.status);
             }
-            return streamTokenPromise;
+            return (await resp.json()).token;
         }
 
         // Connect to stats stream for real-time updates
         async function connectStatsStream() {
             let url = '/api/stats/stream';
-            const token = await getStreamToken();
-            if (token) {
-                url += '?token=' + encodeURIComponent(token);
-            } else {
-                const apiKey = localStorage.getItem(apiKeyStorageKey);
-                if (apiKey) {
-                    url += '?api_key=' + encodeURIComponent(apiKey);
+            if (apiKeyRequired) {
+                if (!localStorage.getItem(apiKeyStorageKey)) {
+                    setLiveIndicator('API key required 🔒');
+                    return;
+                }
+                try {
+                    url += '?token=' + encodeURIComponent(await getStreamToken());
+                } catch (err) {
+                    console.error('Failed to get a stream token:', err);
+                    setLiveIndicator('Disconnected 🔴');
+                    setTimeout(connectStatsStream, streamRetryDelay);
+                    return;
                 }
             }
             const evtSource = new EventSource(url);
@@ -1257,7 +1285,6 @@
                         if (opts.title) el.title = opts.title;
                         if (opts.href) el.setAttribute('href', opts.href);
                         if (opts.onclick) el.onclick = opts.onclick;
-                        if (opts.innerHTML) el.innerHTML = opts.innerHTML; // only for static UI bits, not data
                         if (typeof opts.style === 'string') {
                             el.style.cssText = opts.style;
                         } else if (opts.style) {
@@ -1282,7 +1309,7 @@
                     // Update pending jobs table
                     if (data.pending_jobs && document.getElementById('pending-jobs')) {
                         const tbody = document.getElementById('pending-jobs');
-                        tbody.innerHTML = '';
+                        tbody.replaceChildren();
                         toggleEmptyState(tbody, data.pending_jobs.length);
                         data.pending_jobs.forEach(job => {
                             const tr = document.createElement('tr');
@@ -1322,7 +1349,7 @@
                     // Update processing jobs table
                     if (data.processing_jobs && document.getElementById('processing-jobs')) {
                         const tbody = document.getElementById('processing-jobs');
-                        tbody.innerHTML = '';
+                        tbody.replaceChildren();
                         toggleEmptyState(tbody, data.processing_jobs.length);
                         data.processing_jobs.forEach(job => {
                             const tr = document.createElement('tr');
@@ -1361,7 +1388,7 @@
                     // Update recent jobs table
                     if (data.recent_jobs && document.getElementById('recent-jobs')) {
                         const tbody = document.getElementById('recent-jobs');
-                        tbody.innerHTML = '';
+                        tbody.replaceChildren();
                         toggleEmptyState(tbody, data.recent_jobs.length);
                         data.recent_jobs.forEach(job => {
                             const tr = document.createElement('tr');
@@ -1411,7 +1438,7 @@
                     // Update workers table
                     if (data.workers && document.getElementById('workers-list')) {
                         const tbody = document.getElementById('workers-list');
-                        tbody.innerHTML = '';
+                        tbody.replaceChildren();
                         toggleEmptyState(tbody, data.workers.length);
                         data.workers.forEach(worker => {
                             const tr = document.createElement('tr');
@@ -1469,17 +1496,17 @@
             });
 
             evtSource.onerror = function() {
-                const indicator = document.getElementById('live-indicator');
-                if (indicator) {
-                    indicator.textContent = 'Disconnected 🔴';
+                setLiveIndicator('Disconnected 🔴');
+                // The browser reconnects by itself, with the same URL. It gives
+                // up when that is refused, e.g. because the token has expired
+                // by then: start over with a new token.
+                if (evtSource.readyState === EventSource.CLOSED) {
+                    setTimeout(connectStatsStream, streamRetryDelay);
                 }
             };
 
             evtSource.onopen = function() {
-                const indicator = document.getElementById('live-indicator');
-                if (indicator) {
-                    indicator.textContent = 'Live 🟢';
-                }
+                setLiveIndicator('Live 🟢');
             };
         }
 
@@ -1545,15 +1572,21 @@
         }
 
         // Worker settings modal functions
+        let loadedWorkerSettings = null; // includes settings the form does not show
+
         async function openWorkerSettings(workerId) {
+            loadedWorkerSettings = null;
             document.getElementById('modalWorkerId').textContent = workerId;
             document.getElementById('wsWorkerId').value = workerId;
+            document.getElementById('workerModalStatus').style.display = 'none';
             document.getElementById('workerModal').style.display = 'block';
-            
+
             try {
                 const resp = await authorizedFetch('/api/worker/settings?worker_id=' + encodeURIComponent(workerId));
                 if (resp.ok) {
                     const settings = await resp.json();
+                    if (document.getElementById('wsWorkerId').value !== workerId) return;
+                    loadedWorkerSettings = settings;
                     document.getElementById('wsConcurrency').value = settings.concurrency || 3;
                     document.getElementById('wsHeartbeat').value = settings.heartbeat_interval || 30;
                     document.getElementById('wsJobCheck').value = settings.job_check_interval || 5;
@@ -1564,10 +1597,19 @@
                     document.getElementById('wsMaxCacheSize').value = settings.max_cache_size || 10737418240;
                     document.getElementById('wsLogLevel').value = settings.log_level || 'info';
                     document.getElementById('wsBandwidthLimit').value = settings.bandwidth_limit || 0;
+                } else {
+                    showWorkerError('Failed to load settings: ' + await errorText(resp));
                 }
             } catch (err) {
-                console.error('Failed to load worker settings:', err);
+                showWorkerError('Failed to load settings: ' + err.message);
             }
+        }
+
+        function showWorkerError(message) {
+            const status = document.getElementById('workerModalStatus');
+            status.className = 'status status-error';
+            status.textContent = message;
+            status.style.display = 'block';
         }
 
         function closeWorkerModal() {
@@ -1579,24 +1621,24 @@
             const workerId = document.getElementById('wsWorkerId').value;
             const status = document.getElementById('workerModalStatus');
             
-            const settings = {
+            if (!loadedWorkerSettings) {
+                showWorkerError('The current settings are not loaded, close this dialog and open it again.');
+                return;
+            }
+
+            const settings = Object.assign({}, loadedWorkerSettings, {
                 worker_id: workerId,
                 concurrency: parseInt(document.getElementById('wsConcurrency').value) || 3,
                 heartbeat_interval: parseInt(document.getElementById('wsHeartbeat').value) || 30,
                 job_check_interval: parseInt(document.getElementById('wsJobCheck').value) || 5,
                 job_timeout: parseInt(document.getElementById('wsJobTimeout').value) || 7200,
-                max_api_requests_per_min: 60,
                 download_timeout: parseInt(document.getElementById('wsDownloadTimeout').value) || 1800,
                 upload_timeout: parseInt(document.getElementById('wsUploadTimeout').value) || 1800,
                 max_cache_size: parseInt(document.getElementById('wsMaxCacheSize').value) || 10737418240,
-                cache_cleanup_age: 86400,
                 bandwidth_limit: parseInt(document.getElementById('wsBandwidthLimit').value) || 0,
-                enable_resume_download: true,
                 use_vulkan: document.getElementById('wsUseVulkan').value === 'true',
-                ffmpeg_timeout: 7200,
-                log_level: document.getElementById('wsLogLevel').value,
-                log_format: 'json'
-            };
+                log_level: document.getElementById('wsLogLevel').value
+            });
             
             try {
                 const resp = await authorizedFetch('/api/worker/settings?worker_id=' + encodeURIComponent(workerId), {
@@ -1610,15 +1652,10 @@
                     status.style.display = 'block';
                     setTimeout(function() { closeWorkerModal(); }, 2000);
                 } else {
-                    const data = await resp.json();
-                    status.className = 'status status-error';
-                    status.textContent = 'Error: ' + (data.error || 'Failed to save settings');
-                    status.style.display = 'block';
+                    showWorkerError('Error: ' + await errorText(resp));
                 }
             } catch (err) {
-                status.className = 'status status-error';
-                status.textContent = 'Network error: ' + err.message;
-                status.style.display = 'block';
+                showWorkerError('Network error: ' + err.message);
             }
         });
 
@@ -1636,6 +1673,8 @@
                     status.textContent = 'Worker settings reset to defaults!';
                     status.style.display = 'block';
                     setTimeout(function() { closeWorkerModal(); }, 2000);
+                } else {
+                    showWorkerError('Error: ' + await errorText(resp));
                 }
             } catch (err) {
                 alert('Error: ' + err.message);

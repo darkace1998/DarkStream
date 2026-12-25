@@ -7,10 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,6 +184,7 @@ func (wn *WebhookNotifier) deliver(payload Payload) {
 
 		req, err := http.NewRequestWithContext(wn.ctx, http.MethodPost, wn.webhookURL, bytes.NewReader(data))
 		if err != nil {
+			err = withoutURL(err)
 			slog.Error("Failed to create webhook request", "error", err)
 			wn.record(payload, attempt, 0, err)
 			return
@@ -197,6 +201,7 @@ func (wn *WebhookNotifier) deliver(payload Payload) {
 
 		resp, err := wn.client.Do(req)
 		if err != nil {
+			err = withoutURL(err)
 			lastErr, lastStatus = err, 0
 			slog.Warn("Webhook delivery attempt failed", "attempt", attempt, "error", err, "url", wn.logURL, "job_id", jobID)
 			continue
@@ -222,6 +227,17 @@ func (wn *WebhookNotifier) deliver(payload Payload) {
 
 	slog.Error("Webhook delivery failed after all attempts", "event", payload.Event, "job_id", jobID, "attempts", webhookMaxAttempts, "url", wn.logURL, "last_status", lastStatus, "error", lastErr)
 	wn.record(payload, webhookMaxAttempts, lastStatus, lastErr)
+}
+
+// withoutURL strips the request URL from an HTTP client error. Webhook URLs
+// commonly contain a secret (Slack, Discord), and the error is logged, stored
+// and shown in the delivery list.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s webhook: %w", strings.ToLower(urlErr.Op), urlErr.Err)
+	}
+	return err
 }
 
 // record reports the final delivery outcome to the recorder, if any.

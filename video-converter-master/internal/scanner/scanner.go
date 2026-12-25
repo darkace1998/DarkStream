@@ -168,6 +168,31 @@ func (s *Scanner) ProcessFile(fullPath string) (*models.Job, error) {
 	return s.processFile(fullPath, s.sharedStems(entries)[stemOf(fullPath)])
 }
 
+// OutputPathFor returns where the output of the source at fullPath is stored.
+func (s *Scanner) OutputPathFor(fullPath string) (string, error) {
+	entries, err := os.ReadDir(filepath.Dir(fullPath))
+	if err != nil {
+		return "", fmt.Errorf("failed to list directory: %w", err)
+	}
+	return s.outputPath(fullPath, s.sharedStems(entries)[stemOf(fullPath)], s.GetOptions())
+}
+
+// outputPath derives the output path of a source: the source itself when it is
+// to be replaced, otherwise its place in the output directory.
+func (s *Scanner) outputPath(fullPath string, sharedStem bool, opts ScanOptions) (string, error) {
+	if opts.ReplaceSource {
+		return fullPath, nil
+	}
+	relPath, err := filepath.Rel(s.RootPath, fullPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to compute relative path: %w", err)
+	}
+	if !sharedStem {
+		relPath = strings.TrimSuffix(relPath, filepath.Ext(relPath))
+	}
+	return filepath.Join(s.OutputBase, relPath+extMP4), nil
+}
+
 // isVideo reports whether path has one of the configured video extensions.
 func (s *Scanner) isVideo(path string) bool {
 	return s.VideoExtensions[strings.ToLower(filepath.Ext(path))]
@@ -258,21 +283,10 @@ func (s *Scanner) processFile(fullPath string, sharedStem bool) (*models.Job, er
 	}
 
 	// Generate output path
-	var outputPath string
-	if opts.ReplaceSource {
-		// Replace source file with output (same location)
-		outputPath = fullPath
-	} else {
-		// Place in output directory maintaining structure
-		relPath, relErr := filepath.Rel(s.RootPath, fullPath)
-		if relErr != nil {
-			slog.Warn("Failed to compute relative path", "root", s.RootPath, "path", fullPath, "error", relErr)
-			return nil, relErr
-		}
-		if !sharedStem {
-			relPath = strings.TrimSuffix(relPath, filepath.Ext(relPath))
-		}
-		outputPath = filepath.Join(s.OutputBase, relPath+extMP4)
+	outputPath, err := s.outputPath(fullPath, sharedStem, opts)
+	if err != nil {
+		slog.Warn("Failed to compute relative path", "root", s.RootPath, "path", fullPath, "error", err)
+		return nil, err
 	}
 
 	// Validate paths before creating job

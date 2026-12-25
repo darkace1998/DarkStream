@@ -155,32 +155,16 @@ func (s *Server) ServeWebUI(w http.ResponseWriter, r *http.Request) {
 	// Get worker defaults for display (uses shared helper from http.go)
 	workerDefaults := s.buildRemoteWorkerConfig()
 
-	configFile := ""
-	if s.persister != nil {
-		configFile = s.persister.Path()
-	}
-	// Never render the master API key into the page for unauthorised visitors:
-	// the dashboard HTML is served without auth (it is the login form), so the
-	// key must only be embedded when the request is already authenticated.
-	apiKeyView := ""
-	if authorized {
-		apiKeyView = s.masterCfg.Server.APIKey
-	}
-	serverSettings := ServerSettingsView{
-		Host:         s.masterCfg.Server.Host,
-		Port:         s.masterCfg.Server.Port,
-		APIKey:       apiKeyView,
-		TLSCert:      s.masterCfg.Server.TLSCert,
-		TLSKey:       s.masterCfg.Server.TLSKey,
-		DatabasePath: s.masterCfg.Database.Path,
-		LogLevel:     s.masterCfg.Logging.Level,
-		LogFormat:    s.masterCfg.Logging.Format,
-		ConfigFile:   configFile,
-	}
-
+	// Never render the master API key, or anything about the server's file
+	// system, for unauthorised visitors: the dashboard HTML is served without
+	// auth because it is the login form.
+	var serverSettings ServerSettingsView
 	var locations []models.LocationStatus
-	if s.locMgr != nil {
-		locations = s.locMgr.List()
+	if authorized {
+		serverSettings = s.serverSettingsView()
+		if s.locMgr != nil {
+			locations = s.locMgr.List()
+		}
 	}
 
 	data := WebUIData{
@@ -203,6 +187,25 @@ func (s *Server) ServeWebUI(w http.ResponseWriter, r *http.Request) {
 		slog.Error("Failed to render web UI template", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
+	}
+}
+
+// serverSettingsView returns the server settings as shown in the dashboard.
+func (s *Server) serverSettingsView() ServerSettingsView {
+	configFile := ""
+	if s.persister != nil {
+		configFile = s.persister.Path()
+	}
+	return ServerSettingsView{
+		Host:         s.masterCfg.Server.Host,
+		Port:         s.masterCfg.Server.Port,
+		APIKey:       s.masterCfg.Server.APIKey,
+		TLSCert:      s.masterCfg.Server.TLSCert,
+		TLSKey:       s.masterCfg.Server.TLSKey,
+		DatabasePath: s.masterCfg.Database.Path,
+		LogLevel:     s.masterCfg.Logging.Level,
+		LogFormat:    s.masterCfg.Logging.Format,
+		ConfigFile:   configFile,
 	}
 }
 
@@ -248,7 +251,7 @@ func (s *Server) dashboardJobs(authorized bool) (pending, processing, recent []*
 
 	pending, _ = s.db.GetJobsByStatus("pending", 20)
 	processing, _ = s.db.GetJobsByStatus("processing", 20)
-	for _, status := range []string{"completed", "failed", "cancelled"} {
+	for _, status := range []string{statusCompleted, statusFailed, statusCancelled} {
 		if jobs, err := s.db.GetJobsByStatus(status, 25); err == nil {
 			recent = append(recent, jobs...)
 		}
@@ -258,10 +261,15 @@ func (s *Server) dashboardJobs(authorized bool) (pending, processing, recent []*
 
 // getMasterURL returns the master URL for worker connections
 func (s *Server) getMasterURL() string {
-	if s.masterCfg.Server.Host == "0.0.0.0" {
-		return fmt.Sprintf("http://<server-ip>:%d", s.masterCfg.Server.Port)
+	scheme := "http://"
+	if s.masterCfg.Server.TLSCert != "" && s.masterCfg.Server.TLSKey != "" {
+		scheme = "https://"
 	}
-	return "http://" + net.JoinHostPort(s.masterCfg.Server.Host, strconv.Itoa(s.masterCfg.Server.Port))
+	switch s.masterCfg.Server.Host {
+	case "", "0.0.0.0", "::":
+		return fmt.Sprintf("%s<server-ip>:%d", scheme, s.masterCfg.Server.Port)
+	}
+	return scheme + net.JoinHostPort(s.masterCfg.Server.Host, strconv.Itoa(s.masterCfg.Server.Port))
 }
 
 // GetConfig returns the current configuration as JSON
@@ -286,11 +294,11 @@ func (s *Server) GetConfig(w http.ResponseWriter, r *http.Request) {
 
 // UpdateConfig updates the conversion configuration
 func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request) {
-	s.auditRequest(r, "config.update")
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.auditRequest(r, "config.update")
 	if !s.requireAPIKeyAuth(w, r) {
 		return
 	}
